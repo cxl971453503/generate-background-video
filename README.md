@@ -34,4 +34,4 @@ npm run verify:render
 
 验证默认方案、暖色几何和暗色网格三组规格，检查非法规格回退、实际首尾帧 MAE（小于 2/255），并导出 2 秒 H.264 冒烟视频验证编码、分辨率和帧率。
 
-Remotion 发布授权需在确定运营主体和分发方式后按官方当前条款复核。产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。
+Remotion 发布授权需在确定运营主体和分发方式后按官方当前条款复核。项目导航见 [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)，产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。
