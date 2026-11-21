@@ -1,23 +1,13 @@
 import {Composition} from 'remotion';
-import {z} from 'zod';
-import {BackgroundLoop} from './BackgroundLoop';
+import {LoopBackground} from './compositions/LoopBackground';
+import {createDefaultVisualSpec} from '../shared/visual-spec';
+import type {VisualSpec} from '../shared/visual-spec';
+import type {ComponentType} from 'react';
 
-const loopSchema = z.object({
-  templateId: z.enum(['gradient-flow', 'particle-drift', 'geometric-pulse']),
-  palette: z.array(z.string()),
-  intensity: z.number().min(0).max(1.5),
-});
+const defaultSpec = createDefaultVisualSpec();
 
-const defaultProps = {templateId: 'gradient-flow' as const, palette: ['#75a7ff', '#7ae0d0', '#111d3b'], intensity: 0.7};
+/** 注册唯一的参数化循环背景组合，实际渲染通过 inputProps 覆盖规格。 */
+export function Root() {
+  return <Composition id="LoopBackground" component={LoopBackground as unknown as ComponentType<Record<string, unknown>>} durationInFrames={defaultSpec.duration_seconds * defaultSpec.fps} fps={defaultSpec.fps} width={defaultSpec.resolution.width} height={defaultSpec.resolution.height} defaultProps={{spec: defaultSpec}} calculateMetadata={({props}) => { const spec = (props as unknown as {spec: VisualSpec}).spec; return {durationInFrames: Math.round(spec.duration_seconds * spec.fps), fps: spec.fps, width: spec.resolution.width, height: spec.resolution.height}; }} />;
+}
 
-/** 注册导出规格固定为 1080p、30fps、20 秒的 Remotion 合成。 */
-export const RemotionRoot: React.FC = () => <Composition
-  id="SongBackgroundLoop"
-  component={BackgroundLoop}
-  durationInFrames={600}
-  fps={30}
-  width={1920}
-  height={1080}
-  defaultProps={defaultProps}
-  schema={loopSchema}
-/>;

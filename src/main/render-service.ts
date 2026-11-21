@@ -1,43 +1,51 @@
 import {app} from 'electron';
 import {bundle} from '@remotion/bundler';
-import {getVideoMetadata, makeCancelSignal, renderMedia, selectComposition} from '@remotion/renderer';
-import {access, mkdir, rm, stat} from 'node:fs/promises';
+import {getVideoMetadata, makeCancelSignal, renderMedia, renderStill, selectComposition} from '@remotion/renderer';
+import {PNG} from 'pngjs';
+import {access, mkdir, rm, stat, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
-import type {RenderJob} from '../shared/domain';
-import {createRenderJobs, getRenderContext, loadWorkspace, updateRenderJob} from './workspace-store';
+import type {PromptVideoJob, RenderJob} from '../shared/domain';
+import {createPromptVideoJob, createRenderJobs, getRenderContext, loadWorkspace, saveRenderedVideo, saveRenderedVideoWithResource, updatePromptVideoJob, updateRenderJob} from './workspace-store';
+import {normalizeVisualSpec, validateVisualSpec} from '../shared/visual-spec';
+import {createPromptVisualSpec} from '../shared/prompt-spec';
+import {createVisualSpecFromPrompt} from './vision-provider';
+import {materializeVisualAssets} from './image-provider';
 
 type Queue = {jobIds: string[]; running: boolean};
 const queues = new Map<string, Queue>();
+const promptQueue: Queue = {jobIds: [], running: false};
 const cancelers = new Map<string, () => void>();
 const cancelledJobs = new Set<string>();
 const activeJobs = new Set<string>();
-let bundlePromise: Promise<string> | null = null;
 let publishWorkspace: ((state: Awaited<ReturnType<typeof loadWorkspace>>) => void) | null = null;
 let browserExecutablePromise: Promise<string | undefined> | null = null;
+const remotionRenderTimeoutMs = 10 * 60 * 1000;
+let templateBundlePromise: Promise<string> | null = null;
 
 /** 注册渲染进度发布回调，将主进程状态变化推送给当前窗口。 */
 export function setWorkspacePublisher(publish: typeof publishWorkspace) {
   publishWorkspace = publish;
 }
 
-/** 惰性构建 Remotion 合成项目并缓存 bundle 地址供后续作业复用。 */
-async function getServeUrl(): Promise<string> {
-  if (!bundlePromise) {
-    const entryPoint = resolve(app.getAppPath(), 'src/video/entry.tsx');
-    bundlePromise = bundle({
-      entryPoint,
-      outDir: join(app.getPath('userData'), 'render-cache', 'bundle'),
-      rootDir: app.getAppPath(),
-      enableCaching: true,
-      onProgress: () => undefined,
-    });
+/** 只打包仓库内固定模板库入口，所有歌曲之间复用同一份代码。 */
+async function getTemplateBundle() {
+  if (!templateBundlePromise) {
+    const packagedBundle = resolve(app.getAppPath(), 'out/remotion-template');
+    const packagedBundleReady = app.isPackaged ? access(join(packagedBundle, 'index.html')).then(() => packagedBundle) : Promise.reject(new Error('开发环境使用实时模板源码'));
+    templateBundlePromise = packagedBundleReady.catch(async () => {
+      const cacheDirectory = resolve(app.getPath('userData'), 'render-cache', 'template-library');
+      await mkdir(cacheDirectory, {recursive: true});
+      return bundle({
+        entryPoint: resolve(app.getAppPath(), 'src/video/entry.tsx'),
+        outDir: join(cacheDirectory, 'bundle'),
+        rootDir: app.getAppPath(),
+        enableCaching: false,
+        onProgress: () => undefined,
+        webpackOverride: (configuration) => ({...configuration, resolve: {...configuration.resolve, modules: [...(configuration.resolve?.modules ?? []), join(app.getAppPath(), 'node_modules')]}}),
+      });
+    }).catch((error) => { templateBundlePromise = null; throw error; });
   }
-  try {
-    return await bundlePromise;
-  } catch (error) {
-    bundlePromise = null;
-    throw error;
-  }
+  return templateBundlePromise;
 }
 
 /** 优先寻找已安装的 Chrome/Edge，避免无谓下载 Remotion Headless Shell。 */
@@ -52,7 +60,7 @@ async function getBrowserExecutable(): Promise<string | undefined> {
     ].filter((path): path is string => Boolean(path));
     browserExecutablePromise = (async () => {
       for (const path of candidates) {
-        try { await access(path); return path; } catch { /* Try the next standard browser location. */ }
+        try { await access(path); return path; } catch { /* 当前路径不可用时继续检查下一个浏览器位置。 */ }
       }
       return undefined;
     })();
@@ -67,6 +75,47 @@ async function publishState(taskId: string, jobId: string, update: Parameters<ty
   return state;
 }
 
+/** 持久化提示词视频作业状态并广播到 Renderer。 */
+async function publishPromptState(jobId: string, update: Parameters<typeof updatePromptVideoJob>[1]) {
+  const state = await updatePromptVideoJob(jobId, update);
+  publishWorkspace?.(state);
+  return state;
+}
+
+/** 比较逻辑首末帧的像素差，拒绝明显无法闭合的动画接缝。 */
+async function validateLoopBoundary(
+  serveUrl: string,
+  composition: Awaited<ReturnType<typeof selectComposition>>,
+  inputProps: Record<string, unknown>,
+  browserExecutable: string | undefined,
+) {
+  const [first, last] = await Promise.all([
+    renderStill({serveUrl, composition, inputProps, frame: 0, imageFormat: 'png', output: null, browserExecutable}),
+    renderStill({serveUrl, composition, inputProps, frame: composition.durationInFrames - 1, imageFormat: 'png', output: null, browserExecutable}),
+  ]);
+  if (!first.buffer || !last.buffer) throw new Error('无法读取视频循环接缝帧');
+  const firstImage = PNG.sync.read(first.buffer);
+  const lastImage = PNG.sync.read(last.buffer);
+  if (firstImage.width !== lastImage.width || firstImage.height !== lastImage.height) throw new Error('视频循环接缝帧尺寸不一致');
+  let difference = 0;
+  let changedPixels = 0;
+  const pixelCount = firstImage.width * firstImage.height;
+  for (let offset = 0; offset < firstImage.data.length; offset += 4) {
+    let maximumChannelDifference = 0;
+    for (let channel = 0; channel < 3; channel += 1) {
+      const channelDifference = Math.abs(firstImage.data[offset + channel]! - lastImage.data[offset + channel]!);
+      difference += channelDifference;
+      maximumChannelDifference = Math.max(maximumChannelDifference, channelDifference);
+    }
+    if (maximumChannelDifference > 40) changedPixels += 1;
+  }
+  const averageChannelDifference = difference / (pixelCount * 3);
+  const changedPixelRatio = changedPixels / pixelCount;
+  if (averageChannelDifference >= 2 || changedPixelRatio > 0.16) {
+    throw new Error(`视频循环接缝不连续（平均像素差 ${averageChannelDifference.toFixed(2)}/255，显著变化 ${Math.round(changedPixelRatio * 100)}%），请调整动画并重试`);
+  }
+}
+
 /** 执行单个作业：Remotion 渲染 MP4、检查媒体规格并保存输出路径。 */
 async function renderJob(taskId: string, jobId: string) {
   const context = await getRenderContext(taskId, jobId);
@@ -76,24 +125,45 @@ async function renderJob(taskId: string, jobId: string) {
     if (cancelledJobs.has(jobId)) throw new Error('视频生成已取消');
   };
   const style = context.style;
+  let currentStatus: RenderJob['status'] = 'planning';
+  const log = (message: string) => publishState(taskId, jobId, {status: currentStatus, log: message}).then(() => undefined);
   const safeSongName = (context.task.profile?.songTitle.value || context.task.title).replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 70) || 'song';
   const safeStyleName = style.name.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 40) || 'style';
   const outputDirectory = join(app.getPath('videos'), 'Loop Studio', safeSongName, taskId);
   const outputPath = join(outputDirectory, `${safeSongName}_${safeStyleName}_${jobId}.mp4`);
   await mkdir(outputDirectory, {recursive: true});
-  await publishState(taskId, jobId, {status: 'rendering', progress: 0});
-
-  const serveUrl = await getServeUrl();
-  checkCancelled();
-  const browserExecutable = await getBrowserExecutable();
-  const inputProps = {templateId: style.templateId, palette: style.palette, intensity: style.intensity};
-  const composition = await selectComposition({serveUrl, id: 'SongBackgroundLoop', inputProps, browserExecutable});
-  checkCancelled();
-  const cancellation = makeCancelSignal();
-  cancelers.set(jobId, cancellation.cancel);
-  let lastPublished = 0;
-  let pendingProgress = Promise.resolve();
+  await publishState(taskId, jobId, {status: 'planning', progress: 0});
+  await log(`作业开始：固定模板库渲染，时长 ${context.job.durationSeconds} 秒`);
+  if (!context.job.visualSpec) throw new Error('渲染作业缺少视觉规格，请重新生成视觉方案');
+  const normalized = normalizeVisualSpec(context.job.visualSpec, context.job.audiomap);
+  if (normalized.issues.length) await log(`视觉规格发现 ${normalized.issues.length} 项问题，已使用默认安全规格`);
+  const spec = normalized.spec;
+  const specCheck = validateVisualSpec(spec, context.job.audiomap);
+  if (specCheck.issues.length) throw new Error(`视觉规格校验失败：${specCheck.issues[0]?.message}`);
+  const materializedAssets = await materializeVisualAssets(spec, log, context.job.allowRemoteImageGeneration === true);
+  if (materializedAssets.generatedKeys.length) await log(`已生成并保存 ${materializedAssets.generatedKeys.length} 个缺失图片素材`);
+  if (materializedAssets.skippedKeys.length) await log(`缺少 ${materializedAssets.skippedKeys.length} 个图片或视频素材，未匹配到本地文件的媒体层将跳过`);
+  const serveUrl = await getTemplateBundle();
+  const inputProps: Record<string, unknown> = {spec, audiomap: context.job.audiomap, audiomapSummary: context.job.audiomap?.summary_for_llm, assetSources: materializedAssets.sources, assetDurations: materializedAssets.durations};
+  let cancellation: ReturnType<typeof makeCancelSignal> | undefined;
   try {
+    checkCancelled();
+    const browserExecutable = await getBrowserExecutable();
+    await log(`渲染运行时已准备：${browserExecutable ? '使用本机浏览器' : '使用 Remotion Headless Shell'}`);
+    currentStatus = 'rendering';
+    await publishState(taskId, jobId, {status: 'rendering', progress: 3});
+    await log('开始读取合成规格');
+    const composition = await selectComposition({serveUrl, id: 'LoopBackground', inputProps, browserExecutable});
+    if (composition.durationInFrames !== Math.round(context.job.durationSeconds * spec.fps) || composition.fps !== spec.fps || composition.width !== spec.resolution.width || composition.height !== spec.resolution.height) throw new Error('模板规格与渲染作业参数不一致');
+    checkCancelled();
+    await log('开始检查首尾帧循环接缝');
+    await validateLoopBoundary(serveUrl, composition, inputProps, browserExecutable);
+    checkCancelled();
+    await log('循环接缝检查通过，开始导出 H.264 视频');
+    cancellation = makeCancelSignal();
+    cancelers.set(jobId, cancellation.cancel);
+    let lastPublished = 0;
+    let pendingProgress = Promise.resolve();
     await renderMedia({
       serveUrl,
       composition,
@@ -102,10 +172,11 @@ async function renderJob(taskId: string, jobId: string) {
       outputLocation: outputPath,
       crf: 19,
       x264Preset: 'medium',
-      concurrency: 4,
+      concurrency: 2,
       browserExecutable,
       overwrite: true,
       cancelSignal: cancellation.cancelSignal,
+      timeoutInMilliseconds: remotionRenderTimeoutMs,
       onProgress: ({progress}) => {
         const current = Math.floor(progress * 100);
         if (current === 100 || current - lastPublished >= 2) {
@@ -115,29 +186,131 @@ async function renderJob(taskId: string, jobId: string) {
       },
     });
     await pendingProgress;
-  } catch (error) {
-    await rm(outputPath, {force: true}).catch(() => undefined);
-    throw error;
-  } finally {
-    cancelers.delete(jobId);
-  }
-
-  try {
     checkCancelled();
+    currentStatus = 'validating';
     await publishState(taskId, jobId, {status: 'validating', progress: 99});
+    await log('视频导出完成，开始检查媒体规格');
     const outputStats = await stat(outputPath);
     if (!outputStats.isFile() || outputStats.size < 1024) throw new Error('导出文件为空或不完整');
     const metadata = await getVideoMetadata(outputPath, {logLevel: 'error'});
     checkCancelled();
-    const expectedDuration = 600 / 30;
-    const durationIsValid = metadata.durationInSeconds !== null && Math.abs(metadata.durationInSeconds - expectedDuration) <= 1 / 30 + 0.001;
-    if (metadata.codec !== 'h264' || metadata.width !== 1920 || metadata.height !== 1080 || metadata.fps !== 30 || !durationIsValid) {
+    const expectedDuration = context.job.durationSeconds;
+    const durationIsValid = metadata.durationInSeconds !== null && Math.abs(metadata.durationInSeconds - expectedDuration) <= 1 / spec.fps + 0.001;
+    if (metadata.codec !== 'h264' || metadata.width !== spec.resolution.width || metadata.height !== spec.resolution.height || metadata.fps !== spec.fps || !durationIsValid) {
       throw new Error(`视频规格校验失败：${metadata.codec} ${metadata.width}×${metadata.height} ${metadata.fps}fps`);
     }
+    const resourceState = await saveRenderedVideo(outputPath, `${safeSongName}_${safeStyleName}_${jobId}.mp4`, [safeSongName, safeStyleName]);
+    publishWorkspace?.(resourceState);
+    await log('已将导出视频保存到资源库');
+    const artifactRoot = outputPath.replace(/\.mp4$/i, '');
+    const specPath = `${artifactRoot}.visual_spec.json`;
+    const audiomapPath = `${artifactRoot}.audiomap.json`;
+    const emotionProfilePath = `${artifactRoot}.emotion_profile.json`;
+    const metadataPath = `${artifactRoot}.meta.json`;
+    await Promise.all([
+      writeFile(specPath, JSON.stringify(spec, null, 2), 'utf8'),
+      ...(context.job.audiomap ? [writeFile(audiomapPath, JSON.stringify(context.job.audiomap, null, 2), 'utf8')] : []),
+      ...(context.job.emotionProfile ? [writeFile(emotionProfilePath, JSON.stringify(context.job.emotionProfile, null, 2), 'utf8')] : []),
+      writeFile(metadataPath, JSON.stringify({jobId, specPath, audiomapPath: context.job.audiomap ? audiomapPath : null, emotionProfilePath: context.job.emotionProfile ? emotionProfilePath : null, durationSeconds: context.job.durationSeconds, fps: spec.fps, loopFrames: spec.loop.loop_frames, renderStatus: 'success', fallbackUsed: Boolean(context.job.fallbackUsed || normalized.fallback), fallbackReason: context.job.fallbackReason ?? null}, null, 2), 'utf8'),
+    ]);
+    await log('媒体规格检查通过，作业完成');
     await publishState(taskId, jobId, {status: 'completed', progress: 100, outputPath});
   } catch (error) {
     await rm(outputPath, {force: true}).catch(() => undefined);
+    await log(`作业失败：${error instanceof Error ? error.message : '未知错误'}`).catch(() => undefined);
+    if (error instanceof Error && (error.name === 'TimeoutError' || /operation was aborted due to timeout|timed out/i.test(error.message))) {
+      throw new Error(`Remotion 视频导出超过 ${remotionRenderTimeoutMs / 60_000} 分钟，已停止本次作业`);
+    }
     throw error;
+  } finally {
+    cancelers.delete(jobId);
+  }
+}
+
+/** 根据提示词规划本地视觉规格，渲染并保存为可预览的循环 MP4。 */
+async function renderPromptVideoJob(jobId: string) {
+  const state = await loadWorkspace();
+  const initialJob = state.promptVideoJobs.find((item) => item.id === jobId);
+  if (!initialJob) throw new Error('找不到提示词视频作业');
+  if (initialJob.status === 'cancelled') return;
+  const checkCancelled = () => {
+    if (cancelledJobs.has(jobId)) throw new Error('视频生成已取消');
+  };
+  let outputPath = '';
+  let cancellation: ReturnType<typeof makeCancelSignal> | undefined;
+  try {
+    await publishPromptState(jobId, {status: 'planning', progress: 1});
+    let spec = initialJob.visualSpec;
+    let planner = initialJob.planner;
+    if (initialJob.useConfiguredModel) {
+      await publishPromptState(jobId, {status: 'planning', progress: 2});
+      const planned = await createVisualSpecFromPrompt(initialJob.prompt, initialJob.durationSeconds, true);
+      checkCancelled();
+      spec = planned.spec;
+      planner = planned.planner;
+    }
+    checkCancelled();
+    const checked = validateVisualSpec(spec);
+    if (checked.issues.length) throw new Error(`视觉规格校验失败：${checked.issues[0]?.message}`);
+    await publishPromptState(jobId, {status: 'planning', progress: 3, visualSpec: spec, planner});
+    const outputDirectory = join(app.getPath('videos'), 'Loop Studio', 'Prompt Videos');
+    outputPath = join(outputDirectory, `prompt_${jobId}.mp4`);
+    await mkdir(outputDirectory, {recursive: true});
+    const serveUrl = await getTemplateBundle();
+    const inputProps: Record<string, unknown> = {spec};
+    const browserExecutable = await getBrowserExecutable();
+    checkCancelled();
+    const composition = await selectComposition({serveUrl, id: 'LoopBackground', inputProps, browserExecutable});
+    if (composition.durationInFrames !== Math.round(initialJob.durationSeconds * spec.fps) || composition.fps !== spec.fps || composition.width !== spec.resolution.width || composition.height !== spec.resolution.height) {
+      throw new Error('模板规格与提示词视频参数不一致');
+    }
+    await publishPromptState(jobId, {status: 'rendering', progress: 4});
+    await validateLoopBoundary(serveUrl, composition, inputProps, browserExecutable);
+    checkCancelled();
+    cancellation = makeCancelSignal();
+    cancelers.set(jobId, cancellation.cancel);
+    let lastPublished = 4;
+    let pendingProgress: Promise<unknown> = Promise.resolve();
+    await renderMedia({
+      serveUrl,
+      composition,
+      inputProps,
+      codec: 'h264',
+      outputLocation: outputPath,
+      crf: 19,
+      x264Preset: 'medium',
+      concurrency: 2,
+      browserExecutable,
+      overwrite: true,
+      cancelSignal: cancellation.cancelSignal,
+      timeoutInMilliseconds: remotionRenderTimeoutMs,
+      onProgress: ({progress}) => {
+        const current = Math.min(95, 4 + Math.floor(progress * 91));
+        if (current === 95 || current - lastPublished >= 2) {
+          lastPublished = current;
+          pendingProgress = pendingProgress.then(() => publishPromptState(jobId, {status: 'rendering', progress: current}));
+        }
+      },
+    });
+    await pendingProgress;
+    checkCancelled();
+    await publishPromptState(jobId, {status: 'validating', progress: 98});
+    const outputStats = await stat(outputPath);
+    if (!outputStats.isFile() || outputStats.size < 1024) throw new Error('导出文件为空或不完整');
+    const metadata = await getVideoMetadata(outputPath, {logLevel: 'error'});
+    const durationIsValid = metadata.durationInSeconds !== null && Math.abs(metadata.durationInSeconds - initialJob.durationSeconds) <= 1 / spec.fps + 0.001;
+    if (metadata.codec !== 'h264' || metadata.width !== spec.resolution.width || metadata.height !== spec.resolution.height || metadata.fps !== spec.fps || !durationIsValid) {
+      throw new Error(`视频规格校验失败：${metadata.codec} ${metadata.width}×${metadata.height} ${metadata.fps}fps`);
+    }
+    checkCancelled();
+    const saved = await saveRenderedVideoWithResource(outputPath, `prompt_${jobId.slice(0, 8)}.mp4`, ['提示词生成', '循环背景'], initialJob.prompt);
+    publishWorkspace?.(saved.state);
+    await publishPromptState(jobId, {status: 'completed', progress: 100, outputPath, resourceId: saved.resource.id});
+  } catch (error) {
+    if (outputPath) await rm(outputPath, {force: true}).catch(() => undefined);
+    throw error;
+  } finally {
+    cancelers.delete(jobId);
   }
 }
 
@@ -152,7 +325,8 @@ async function processQueue(taskId: string, queue: Queue) {
       } catch (error) {
         const status: RenderJob['status'] = cancelledJobs.has(jobId) ? 'cancelled' : 'failed';
         cancelledJobs.delete(jobId);
-        await publishState(taskId, jobId, {status, error: error instanceof Error ? error.message : '视频渲染失败'}).catch(() => undefined);
+        const message = error instanceof Error ? error.message : '视频渲染失败';
+        await publishState(taskId, jobId, {status, error: message, log: `作业终止：${message}`}).catch(() => undefined);
       } finally {
         activeJobs.delete(jobId);
       }
@@ -169,8 +343,8 @@ async function processQueue(taskId: string, queue: Queue) {
 }
 
 /** 按风格创建独立作业并放入该歌曲任务的渲染队列。 */
-export async function enqueueSongRenderJobs(taskId: string, styleOptionIds: string[]) {
-  const result = await createRenderJobs(taskId, styleOptionIds);
+export async function enqueueSongRenderJobs(taskId: string, styleOptionIds: string[], durationSeconds: number, allowRemoteImageGeneration: boolean) {
+  const result = await createRenderJobs(taskId, styleOptionIds, durationSeconds, allowRemoteImageGeneration);
   publishWorkspace?.(result.state);
   const queue = queues.get(taskId) ?? {jobIds: [], running: false};
   queue.jobIds.push(...result.jobs.map((job) => job.id));
@@ -180,6 +354,47 @@ export async function enqueueSongRenderJobs(taskId: string, styleOptionIds: stri
     void processQueue(taskId, queue);
   }
   return result.state;
+}
+
+/** 创建提示词视频作业并放入独立的本地渲染队列。 */
+export async function enqueuePromptVideoJob(prompt: string, durationSeconds: number, useConfiguredModel: boolean) {
+  const planned = useConfiguredModel
+    ? {spec: createPromptVisualSpec(prompt, durationSeconds), planner: '等待模型规划'}
+    : await createVisualSpecFromPrompt(prompt, durationSeconds, false);
+  const result = await createPromptVideoJob(prompt, durationSeconds, planned.spec, planned.planner, useConfiguredModel);
+  publishWorkspace?.(result.state);
+  promptQueue.jobIds.push(result.job.id);
+  if (!promptQueue.running) {
+    promptQueue.running = true;
+    void processPromptQueue();
+  }
+  return result.state;
+}
+
+/** 逐个执行独立提示词渲染作业，单项失败不会阻断后续任务。 */
+async function processPromptQueue() {
+  try {
+    while (promptQueue.jobIds.length > 0) {
+      const jobId = promptQueue.jobIds.shift()!;
+      activeJobs.add(jobId);
+      try {
+        await renderPromptVideoJob(jobId);
+      } catch (error) {
+        const status: PromptVideoJob['status'] = cancelledJobs.has(jobId) ? 'cancelled' : 'failed';
+        cancelledJobs.delete(jobId);
+        const message = error instanceof Error ? error.message : '视频生成失败';
+        await publishPromptState(jobId, {status, error: message}).catch(() => undefined);
+      } finally {
+        activeJobs.delete(jobId);
+      }
+    }
+  } finally {
+    promptQueue.running = false;
+    if (promptQueue.jobIds.length > 0) {
+      promptQueue.running = true;
+      void processPromptQueue();
+    }
+  }
 }
 
 /** 取消正在渲染的作业，或将尚未开始的排队作业标记为取消。 */
@@ -203,11 +418,27 @@ export async function cancelSongRenderJob(taskId: string, jobId: string) {
   return updated;
 }
 
+/** 取消排队或正在渲染的提示词视频作业。 */
+export async function cancelPromptVideoJob(jobId: string) {
+  const state = await loadWorkspace();
+  const job = state.promptVideoJobs.find((item) => item.id === jobId);
+  if (!job) throw new Error('找不到提示词视频作业');
+  const cancel = cancelers.get(jobId);
+  if (cancel || activeJobs.has(jobId)) {
+    cancelledJobs.add(jobId);
+    cancel?.();
+    return state;
+  }
+  const updated = await updatePromptVideoJob(jobId, {status: 'cancelled'});
+  publishWorkspace?.(updated);
+  return updated;
+}
+
 /** 启动时恢复上次退出前仍处于活动状态的渲染作业。 */
 export async function resumeQueuedRenderJobs() {
   const state = await loadWorkspace();
   for (const task of state.tasks) {
-    const queuedJobs = task.renderJobs.filter((job) => job.status === 'queued' || job.status === 'rendering' || job.status === 'validating');
+  const queuedJobs = task.renderJobs.filter((job) => job.status === 'planning' || job.status === 'queued' || job.status === 'rendering' || job.status === 'validating');
     if (queuedJobs.length) {
       for (const job of queuedJobs) await updateRenderJob(task.id, job.id, {status: 'queued'});
       const queue = queues.get(task.id) ?? {jobIds: [], running: false};
@@ -218,6 +449,13 @@ export async function resumeQueuedRenderJobs() {
         void processQueue(task.id, queue);
       }
     }
+  }
+  const queuedPromptJobs = state.promptVideoJobs.filter((job) => job.status === 'planning' || job.status === 'queued' || job.status === 'rendering' || job.status === 'validating');
+  for (const job of queuedPromptJobs) await updatePromptVideoJob(job.id, {status: 'queued', progress: 0});
+  promptQueue.jobIds.push(...queuedPromptJobs.map((job) => job.id));
+  if (promptQueue.jobIds.length && !promptQueue.running) {
+    promptQueue.running = true;
+    void processPromptQueue();
   }
   publishWorkspace?.(await loadWorkspace());
 }

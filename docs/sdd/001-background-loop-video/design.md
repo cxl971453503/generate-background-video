@@ -1,54 +1,37 @@
 # 正式产品模块设计
 
-## 目录与模块
+## 模块与数据流
 
-- src/main：Electron 主进程、应用生命周期、文件对话框、白名单 IPC、凭据、持久化与渲染队列。
-- src/preload：最小化、白名单化 API 桥接。
-- src/renderer：React 任务列表、歌曲详情、识谱校对、风格、生成结果。
-- src/shared：共享类型、Schema、事件协议。
-- src/domain：会话/歌曲任务/风格/生成作业对象和状态迁移。
-- src/main/vision-provider.ts：OpenAI-compatible Vision 服务与逐次图片外发授权。
-- src/main/render-service.ts：Remotion bundling、作业队列、取消、恢复、进度和输出校验。
-- src/video：正式 Remotion 合成入口、模板与动态内容。
-- docs：PRD、SDD 和开发记录。
+- `src/main`：Electron IPC、任务仓储、图片/音频导入、模型请求、作业队列和 Remotion 渲染。
+- `src/preload`：仅暴露白名单 IPC API。
+- `src/renderer`：歌曲任务、资料确认、音频导入、本地解码分析、视觉方案和渲染结果。
+- `src/shared`：领域类型、Zod Schema、audiomap 和 visual spec 校验/默认回退。
+- `src/video`：固定 Remotion composition、原语组件、loop 工具、seeded random、颜色函数和 registry。
 
-## 模块职责
+流程：
 
-### Electron 主进程
-负责应用生命周期、会话仓储、图片导入、模型凭据、识谱请求、Remotion 渲染和生成队列。所有操作接收 songTaskId；渲染还需 styleOptionId。
+```text
+简谱 / 音频 → 本地 audiomap → 用户确认歌曲资料 → LLM emotion_profile
+→ LLM visual_spec × 3 → 本地校验 / 修复 / 回退 → 用户选择
+→ 固定 Remotion 模板库 → 首尾帧验收 → MP4 + emotion/spec/audiomap/meta
+```
 
-### React Renderer
-以歌曲任务列表为主导航；打开任务后显示图片、歌曲资料、风格候选和视频结果。所有编辑都保存在对应歌曲任务内。
+## 主进程
 
-### Vision Provider
-独立接口接入可配置的多模态模型。外发图片前展示当前歌曲、文件清单和端点并取得用户确认。模型返回按 Schema 验证的草稿；错误保留输入并支持手动处理。
+音频和简谱存于用户工作区，简谱图片仅在明确外发确认后发送。音频分析发生在 Renderer 的本地 Web Audio API；仅在后续用户确认模型外发范围时发送 audiomap 摘要，不传原始音频。推荐请求固定模型端点、profile fingerprint 和 audiomap 快照，资料改变时丢弃响应。
 
-### Remotion Renderer
-参数化模板输出 MP4。每个 RenderJob 使用唯一输出位置，支持进度、取消、错误恢复、文件校验和逐项重试。输出归档在系统视频目录，不包含播放器控制。
+LLM Provider 只返回结构化 JSON。模型能力提示从 `src/video/lib/registry.ts` 自动导出；Schema、section 引用、loop pattern、粒子数、opacity 总量及组件参数在本地校验。情绪/视觉结构失败最多再请求一次修复，最终保存默认回退及原因。
 
-### 本地数据
-工作区 JSON 使用 schemaVersion，存放多个歌曲任务；图片以任务相对路径归档，视频存到系统“视频/Loop Studio”目录。RenderJob 创建时保留风格参数快照。
+## 模板库
 
-## 数据隔离
+`LoopBackground` 按元素类型分派七个参数化原语。动画使用局部循环帧；位置、周期、渐变、涟漪和种子在接缝处闭合。画面无文字、外部资源、CSS 时间轴或非确定性随机。元素参数 Schema 与能力 Catalog 统一在 registry，避免提示词和渲染器能力漂移。
 
-- 识谱、推荐和生成命令都必须提供 songTaskId。
-- RenderJob 必须提供 styleOptionId，保存参数快照。
-- 并发任务用独立 requestId、状态和错误对象。
-- 修改歌曲资料后，旧风格标记为过期或需用户确认。
-- 删除歌曲任务时让用户决定是否删除关联媒体。
-- 对话入口不能把整个会话当成单首歌曲上下文。
+## Renderer 与存储
 
-## IPC 和安全
+构建时固定模板 bundle 写入 `out/remotion-template`；开发时从 `src/video/entry.tsx` 实时 bundle。不同 RenderJob 共享已验证模板代码，差异只来自冻结的 `visualSpec` 和 audiomap summary props。打包 bundle 不包含按作业生成的源文件。
 
-主进程通过白名单命令暴露文件导入、任务读写、识谱、风格推荐、生成和取消。Renderer 不持有明文密钥，不开放任意 IPC。校验文件类型/大小、路径和外部模型返回。图片只发送当前歌曲且须显式确认。
+本地 workspace schemaVersion 保持 1；新增音频、audiomap、emotion profile 和 visual spec 字段为可选，当前 JSON 可直接保存结构化数据。每个 MP4 同目录保存 emotion profile、validated spec、audiomap（如有）和包含 fallback 状态的 metadata。文件输出仍按歌曲任务 ID 隔离。
 
-## 构建配置
+## 已知范围
 
-electron-vite 6 使用 `main.build.externalizeDeps` 与 `preload.build.externalizeDeps` 外置 Node 依赖。项目 TypeScript 文件使用相对导入，不配置 `baseUrl` 或未使用的 `paths` alias。
-
-## 首版建议接口
-
-recognizeScore(songTaskId, scoreAssetIds, consentId) 返回识谱草稿。  
-recommendStyles(songTaskId, confirmedProfile) 返回候选列表。  
-renderStyle(songTaskId, styleOptionId) 返回一个 RenderJob。  
-renderSelectedStyles(songTaskId, styleOptionIds) 创建多个独立 RenderJob。
+当前音频分析是确定性基础分析器，不做和弦/调性或乐器识别，也不改变视频画面中的真实歌曲播放。更高级的本地音乐分析可替换 audiomap extractor，但保持同一数据契约。

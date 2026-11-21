@@ -14,4 +14,9 @@
 | D-10 | Remotion 授权 | 发布前检查 | 按产品运营主体与分发方式核对当前 license 条款 |
 | D-11 | electron-vite 依赖外置配置 | 已选 | 使用 `main.build.externalizeDeps` 和 `preload.build.externalizeDeps`，不调用弃用插件函数 |
 | D-12 | TypeScript 路径解析 | 已选 | 采用相对导入；不配置已弃用的 `baseUrl` 或当前未用到的 `paths` |
+| D-14 | 自定义导出时长 | 已实现 | 批量导出支持 5–60 秒整数秒，默认 20 秒；时长保存到歌曲任务和每个 RenderJob |
+| D-15 | 每任务一张简谱 | 已选 | 一个歌曲任务只处理一首歌并保存一张简谱；可替换/删除，变更会让资料和风格重新进入审核 |
+| D-16 | 歌曲任务身份 | 已选 | 任务 ID 是唯一身份；任务名称只用于显示，允许重复 |
+| D-17 | LLM 与 Remotion 边界 | 已实现 | LLM 只生成 emotion profile 和 visual spec JSON；Remotion 仅运行固定参数化模板库 |
+| D-18 | 音频骨架 | 已实现 | 原始音频本地保存和分析；模型只在外发确认后接收 audiomap 摘要；仅简谱时用低置信参考骨架 |
 

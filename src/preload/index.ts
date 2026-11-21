@@ -1,5 +1,6 @@
-import {contextBridge, ipcRenderer} from 'electron';
-import type {RecognitionReview, ScoreImportResult, SongProfile, VisionProviderSettings, WorkspaceState} from '../shared/domain';
+import {contextBridge, ipcRenderer, webUtils} from 'electron';
+import type {AudioImportResult, ImageProviderConfigInput, ImageProviderSettings, RecognitionReview, ResourceImportResult, ScoreImportResult, SongProfile, StyleRecommendationReview, VisionConnectionTestResult, VisionProviderSettings, WorkspaceState} from '../shared/domain';
+import type {AudioMap} from '../shared/visual-spec';
 
 /** 仅暴露 Renderer 所需的白名单操作，不直接暴露 ipcRenderer。 */
 const api = {
@@ -13,8 +14,33 @@ const api = {
   selectSongTask: (taskId: string | null): Promise<WorkspaceState> => ipcRenderer.invoke('task:select', taskId),
   /** 删除歌曲任务，并根据参数选择是否清理媒体文件。 */
   deleteSongTask: (taskId: string, deleteMedia: boolean): Promise<WorkspaceState> => ipcRenderer.invoke('task:delete', taskId, deleteMedia),
+  /** 通过文件选择器导入本地音频。 */
+  importAudioFile: (taskId: string): Promise<AudioImportResult> => ipcRenderer.invoke('audio:import', taskId),
+  /** 将拖入的本地音频路径交给主进程校验并存储。 */
+  importDroppedAudioFile: (taskId: string, file: File): Promise<AudioImportResult> => ipcRenderer.invoke('audio:import-path', taskId, webUtils.getPathForFile(file)),
+  /** 读取工作区内音频，用于本地分析。 */
+  readAudioData: (taskId: string): Promise<{mimeType: string; base64: string}> => ipcRenderer.invoke('audio:read', taskId),
+  /** 删除任务内音频并刷新工作区。 */
+  removeAudioFile: (taskId: string): Promise<WorkspaceState> => ipcRenderer.invoke('audio:remove', taskId),
+  /** 保存本地分析得到的音乐骨架。 */
+  saveAudioMap: (taskId: string, audiomap: AudioMap): Promise<WorkspaceState> => ipcRenderer.invoke('audiomap:save', taskId, audiomap),
+  /** 通过系统文件选择器导入图片或视频到资源库。 */
+  importResources: (): Promise<ResourceImportResult> => ipcRenderer.invoke('resource:import'),
+  /** 删除资源库中的一个素材文件。 */
+  removeResource: (resourceId: string): Promise<WorkspaceState> => ipcRenderer.invoke('resource:remove', resourceId),
+  /** 获取本地资源文件的安全预览地址，不返回磁盘路径。 */
+  getResourceUrl: (resourceId: string): Promise<string> => ipcRenderer.invoke('resource:url', resourceId),
   /** 打开文件选择器并导入当前歌曲的简谱图片。 */
   importScoreImages: (taskId: string): Promise<ScoreImportResult> => ipcRenderer.invoke('score:import', taskId),
+  /** 将拖放的本地图片转换为受校验的文件路径并导入歌曲任务。 */
+  importDroppedScoreImages: (taskId: string, files: File[]): Promise<ScoreImportResult> => {
+    const paths = files.map((file) => webUtils.getPathForFile(file)).filter(Boolean);
+    return ipcRenderer.invoke('score:import-paths', taskId, paths);
+  },
+  /** 替换指定歌曲任务中的唯一简谱图片。 */
+  replaceScoreImage: (taskId: string, assetId: string): Promise<ScoreImportResult> => ipcRenderer.invoke('score:replace', taskId, assetId),
+  /** 从指定歌曲任务中永久移除简谱图片。 */
+  removeScoreImage: (taskId: string, assetId: string): Promise<WorkspaceState> => ipcRenderer.invoke('score:remove', taskId, assetId),
   /** 读取歌曲任务内的简谱预览并封装为 data URL。 */
   readScoreImage: async (taskId: string, assetId: string): Promise<string> => {
     const image: {mimeType: string; base64: string} = await ipcRenderer.invoke('score:read', taskId, assetId);
@@ -24,24 +50,52 @@ const api = {
   getVisionProviderSettings: (): Promise<VisionProviderSettings> => ipcRenderer.invoke('vision:get-settings'),
   /** 更新服务地址、模型及加密保存的 API Key。 */
   updateVisionProviderSettings: (input: {endpoint: string; model: string; apiKey?: string}): Promise<VisionProviderSettings> => ipcRenderer.invoke('vision:update-settings', input),
+  /** 验证服务连通性和模型列表，不发送歌曲图片。 */
+  testVisionProviderConnection: (input: {endpoint: string; model: string; apiKey?: string}): Promise<VisionConnectionTestResult> => ipcRenderer.invoke('vision:test-connection', input),
+  /** 读取图片生成服务配置状态，不返回 API Key 明文；异常或旧进程返回空配置列表。 */
+  getImageProviderSettings: async (): Promise<ImageProviderSettings> => {
+    const settings: unknown = await ipcRenderer.invoke('image:get-settings');
+    const providers = settings && typeof settings === 'object' && Array.isArray((settings as {providers?: unknown}).providers)
+      ? (settings as ImageProviderSettings).providers
+      : [];
+    return {providers};
+  },
+  /** 保存多组图片生成服务及各自的优先级和失败重试次数。 */
+  updateImageProviderSettings: async (input: ImageProviderConfigInput[]): Promise<ImageProviderSettings> => {
+    const settings: unknown = await ipcRenderer.invoke('image:update-settings', input);
+    const providers = settings && typeof settings === 'object' && Array.isArray((settings as {providers?: unknown}).providers)
+      ? (settings as ImageProviderSettings).providers
+      : [];
+    return {providers};
+  },
   /** 生成一次性外发确认单，返回端点与待发送文件清单。 */
   prepareScoreRecognition: (taskId: string): Promise<RecognitionReview> => ipcRenderer.invoke('vision:prepare-recognition', taskId),
+  /** 创建只包含歌曲文字资料的风格推荐外发确认单。 */
+  prepareStyleRecommendation: (taskId: string, audiomap?: AudioMap): Promise<StyleRecommendationReview> => ipcRenderer.invoke('style:prepare-recommendation', taskId, audiomap),
   /** 使用用户确认的清单识读当前歌曲并保存待校对资料。 */
   recognizeSongTask: (taskId: string, token: string): Promise<WorkspaceState> => ipcRenderer.invoke('vision:recognize', taskId, token),
   /** 保存用户编辑的歌曲资料及整体确认状态。 */
   saveSongProfile: (taskId: string, profile: SongProfile, confirmed: boolean): Promise<WorkspaceState> => ipcRenderer.invoke('task:save-profile', taskId, profile, confirmed),
   /** 为歌曲生成推荐风格。 */
-  recommendSongStyles: (taskId: string): Promise<WorkspaceState> => ipcRenderer.invoke('style:recommend', taskId),
+  recommendSongStyles: (taskId: string, token: string): Promise<WorkspaceState> => ipcRenderer.invoke('style:recommend', taskId, token),
   /** 更新歌曲任务内选择的风格。 */
   selectSongStyles: (taskId: string, styleOptionIds: string[]): Promise<WorkspaceState> => ipcRenderer.invoke('style:select', taskId, styleOptionIds),
   /** 修改某个风格的动效强度。 */
   updateSongStyleIntensity: (taskId: string, styleOptionId: string, intensity: number): Promise<WorkspaceState> => ipcRenderer.invoke('style:update-intensity', taskId, styleOptionId, intensity),
   /** 为一个或多个风格创建独立 MP4 渲染作业。 */
-  startRender: (taskId: string, styleOptionIds: string[]): Promise<WorkspaceState> => ipcRenderer.invoke('render:start', taskId, styleOptionIds),
+  startRender: (taskId: string, styleOptionIds: string[], durationSeconds: number, allowRemoteImageGeneration: boolean): Promise<WorkspaceState> => ipcRenderer.invoke('render:start', taskId, styleOptionIds, durationSeconds, allowRemoteImageGeneration),
   /** 取消一个排队中或正在执行的渲染作业。 */
   cancelRender: (taskId: string, jobId: string): Promise<WorkspaceState> => ipcRenderer.invoke('render:cancel', taskId, jobId),
   /** 在系统文件管理器中定位作业输出文件。 */
   showRenderOutput: (taskId: string, jobId: string): Promise<void> => ipcRenderer.invoke('render:show-output', taskId, jobId),
+  /** 将指定作业的完整输出路径复制到系统剪贴板。 */
+  copyRenderOutputPath: (taskId: string, jobId: string): Promise<void> => ipcRenderer.invoke('render:copy-output-path', taskId, jobId),
+  /** 创建并排队一个由提示词驱动的本地视频生成作业。 */
+  startPromptVideo: (prompt: string, durationSeconds: number, useConfiguredModel: boolean): Promise<WorkspaceState> => ipcRenderer.invoke('prompt-video:start', prompt, durationSeconds, useConfiguredModel),
+  /** 取消一个排队中或正在执行的提示词视频作业。 */
+  cancelPromptVideo: (jobId: string): Promise<WorkspaceState> => ipcRenderer.invoke('prompt-video:cancel', jobId),
+  /** 在默认浏览器中打开 Remotion 官方文档白名单页面。 */
+  openRemotionDocs: (docsPath: string): Promise<void> => ipcRenderer.invoke('docs:open-remotion', docsPath),
   /** 订阅工作区更新并返回取消订阅函数。 */
   onWorkspaceChanged: (callback: (state: WorkspaceState) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: WorkspaceState) => callback(state);

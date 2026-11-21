@@ -1,6 +1,6 @@
 # 歌曲背景循环视频生成器
 
-Windows 桌面客户端工作区，按歌曲任务管理简谱资料、推荐风格和视频导出。
+Windows 桌面工作台，用歌曲资料生成无文字、可循环的 Remotion 背景视频。
 
 ## 开发
 
@@ -11,22 +11,20 @@ npm install
 npm run dev
 ```
 
-构建桌面端资源并运行类型检查：
+检查类型并构建客户端及固定 Remotion 模板 bundle：
 
 ```powershell
 npm run typecheck
 npm run build
 ```
 
-## MVP 工作流
+## 工作流
 
-1. 新建一首歌曲的任务，上传一张或多张 PNG/JPG/WebP 简谱图。
-2. 在“模型与渲染设置”配置 OpenAI-compatible Vision 服务。API Key 使用 Electron `safeStorage` 加密保存。
-3. 点击识谱后核对接收地址和文件清单，再确认发送。识谱结果逐字段编辑并标记核对后才能确认歌曲资料。
-4. 推荐 3 种视频风格，可调整动效强度、单独导出或批量导出。
-5. MP4 使用本地 Remotion 渲染，规格为 H.264、1920×1080、30fps，保存在系统“视频\Loop Studio”目录。
-
-导出时 Remotion 优先复用系统 Chrome 或 Edge 的 headless 模式；未检测到时会准备 Remotion Headless Shell。
+1. 创建歌曲任务，导入简谱图片、歌曲音频或直接手动填写歌曲资料。简谱可在用户确认后发送模型识读；音频留在本机分析。
+2. 用户确认外发范围后，工作台优先使用本机音频骨架；仅有简谱时构造明确标记的参考 audiomap，再依次请求模型生成结构化 `emotion_profile` 和 3 组 `visual_spec`。
+3. 每组方案只能选择模板注册表提供的原语、运动模式和参数。Zod、引用、循环及性能规则会在本地校验；单次修复失败或低置信时使用默认规格。
+4. 用户选择一种方案并设置 5–60 秒导出时长。固定的 `LoopBackground` composition 读取规格 props，由本地参数化模板绘制；LLM 不生成或执行 Remotion 代码。
+5. 导出 H.264 MP4；视频旁保存 `.emotion_profile.json`、`.visual_spec.json`、可用的 `.audiomap.json` 和 `.meta.json`。输出保存在系统“视频\Loop Studio”目录。
 
 ## 渲染验证
 
@@ -34,6 +32,6 @@ npm run build
 npm run verify:render
 ```
 
-该命令为三个内置模板各导出 2 秒短片，并校验 MP4 编码、分辨率、帧率和时长。Remotion 发布授权需在确定运营主体和分发方式后按官方当前条款复核。
+验证默认方案、暖色几何和暗色网格三组规格，检查非法规格回退、实际首尾帧 MAE（小于 2/255），并导出 2 秒 H.264 冒烟视频验证编码、分辨率和帧率。
 
-产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。
+Remotion 发布授权需在确定运营主体和分发方式后按官方当前条款复核。产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。

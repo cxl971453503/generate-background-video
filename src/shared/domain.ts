@@ -1,5 +1,12 @@
+import {z} from 'zod';
+import type {AudioMap, EmotionProfile, VisualSpec} from './visual-spec';
+
 export type Confidence = 'high' | 'medium' | 'low' | 'unknown';
 export type FieldSource = 'user' | 'score-image' | 'model' | 'unknown';
+
+export const DEFAULT_RENDER_DURATION_SECONDS = 20;
+export const MIN_RENDER_DURATION_SECONDS = 5;
+export const MAX_RENDER_DURATION_SECONDS = 60;
 
 export interface SongField<T> {
   value: T | null;
@@ -20,11 +27,48 @@ export interface ScoreAsset {
   addedAt: string;
 }
 
+export interface AudioAsset {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  durationSeconds?: number;
+  relativePath: string;
+  addedAt: string;
+}
+
+/** 资源库中的图片或视频素材。资源文件统一保存在本地工作区。 */
+export interface ResourceAsset {
+  id: string;
+  name: string;
+  kind: 'image' | 'video';
+  mimeType: string;
+  size: number;
+  width?: number;
+  height?: number;
+  durationSeconds?: number;
+  relativePath: string;
+  source: 'imported' | 'generated' | 'rendered';
+  assetKey?: string;
+  prompt?: string;
+  promptFingerprint?: string;
+  tags: string[];
+  createdAt: string;
+}
+
+export interface ResourceImportResult {
+  state: WorkspaceState;
+  rejected: Array<{name: string; reason: string}>;
+  cancelled: boolean;
+}
+
 export interface ScoreImportResult {
   state: WorkspaceState;
   rejected: Array<{name: string; reason: string}>;
   cancelled: boolean;
 }
+
+export interface AudioImportResult {state: WorkspaceState; rejected: string | null; cancelled: boolean}
 
 export interface VisionProviderSettings {
   endpoint: string;
@@ -32,11 +76,53 @@ export interface VisionProviderSettings {
   apiKeyConfigured: boolean;
 }
 
+export type ImageProviderKind = 'openai' | 'cloudflare';
+
+export interface ImageProviderEntrySettings {
+  id: string;
+  provider: ImageProviderKind;
+  baseUrl: string;
+  model: string;
+  priority: number;
+  maxAttempts: number;
+  apiKeyConfigured: boolean;
+}
+
+export interface ImageProviderSettings {
+  providers: ImageProviderEntrySettings[];
+}
+
+export interface ImageProviderConfigInput {
+  id: string;
+  provider: ImageProviderKind;
+  baseUrl: string;
+  model: string;
+  priority: number;
+  maxAttempts: number;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface VisionConnectionTestResult {
+  modelAvailable: boolean | null;
+  message: string;
+}
+
 export interface RecognitionReview {
   token: string;
   endpoint: string;
   model: string;
   files: Array<{id: string; name: string; size: number}>;
+}
+
+/** 用户确认歌曲资料后，将要发送给创意模型的资料范围。 */
+export interface StyleRecommendationReview {
+  token: string;
+  endpoint: string;
+  model: string;
+  songTitle: string;
+  includedFields: string[];
+  audioSummaryIncluded?: boolean;
 }
 
 export interface SongProfile {
@@ -48,6 +134,23 @@ export interface SongProfile {
   mood: SongField<string>;
   notesSummary: SongField<string>;
 }
+
+/** LLM 生成的候选方案用于展示创意方向，并通过 visualSpec 绑定本地模板参数。 */
+export interface StyleConcept {
+  visualStyle: string;
+  visualElements: string[];
+  motionDescription: string;
+  loopPlan: string;
+  rationale: string;
+}
+
+export const styleConceptSchema = z.object({
+  visualStyle: z.string().trim().min(4).max(120),
+  visualElements: z.array(z.string().trim().min(1).max(80)).min(2).max(8),
+  motionDescription: z.string().trim().min(8).max(400),
+  loopPlan: z.string().trim().min(8).max(300),
+  rationale: z.string().trim().min(8).max(400),
+}).strict();
 
 export type SongTaskStatus =
   | 'created'
@@ -63,9 +166,16 @@ export type SongTaskStatus =
 export interface StyleOption {
   id: string;
   songTaskId: string;
-  templateId: 'gradient-flow' | 'particle-drift' | 'geometric-pulse';
   name: string;
   description: string;
+  concept?: StyleConcept;
+  /** 由模型选择模板能力后生成的结构化视觉规格。 */
+  visualSpec?: VisualSpec;
+  /** 生成该视觉规格时使用的情绪画像。 */
+  emotionProfile?: EmotionProfile;
+  /** 视觉规格是否使用了确定性默认回退。 */
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
   palette: string[];
   intensity: number;
   selected: boolean;
@@ -73,16 +183,46 @@ export interface StyleOption {
   createdAt: string;
 }
 
-export type RenderJobStatus = 'queued' | 'rendering' | 'validating' | 'completed' | 'failed' | 'cancelled';
+export type RenderJobStatus = 'planning' | 'queued' | 'rendering' | 'validating' | 'completed' | 'failed' | 'cancelled';
 
 export interface RenderJob {
   id: string;
   songTaskId: string;
   styleOptionId: string;
-  styleSnapshot: Pick<StyleOption, 'templateId' | 'palette' | 'intensity' | 'name'>;
+  styleSnapshot: Pick<StyleOption, 'palette' | 'intensity' | 'name' | 'concept'>;
+  /** 冻结到作业中的模板参数；渲染只读取此结构化规格。 */
+  visualSpec?: VisualSpec;
+  emotionProfile?: EmotionProfile;
+  audiomap?: AudioMap;
+  /** 用户在导出确认中明确允许为缺失图片调用外部图片服务。 */
+  allowRemoteImageGeneration?: boolean;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+  /** 作业执行过程的脱敏日志，便于定位网络、编译和渲染阶段失败。 */
+  logs?: Array<{at: string; message: string}>;
+  durationSeconds: number;
   status: RenderJobStatus;
   progress: number;
   outputPath?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PromptVideoJobStatus = 'queued' | 'planning' | 'rendering' | 'validating' | 'completed' | 'failed' | 'cancelled';
+
+/** 独立提示词视频生成页创建的单次本地渲染作业。 */
+export interface PromptVideoJob {
+  id: string;
+  prompt: string;
+  durationSeconds: number;
+  visualSpec: VisualSpec;
+  planner: string;
+  useConfiguredModel?: boolean;
+  status: PromptVideoJobStatus;
+  progress: number;
+  outputPath?: string;
+  resourceId?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -93,17 +233,63 @@ export interface SongTask {
   title: string;
   status: SongTaskStatus;
   scoreAssets: ScoreAsset[];
+  /** 仅在本机保存的音频输入；原始音频不会上传给模型。 */
+  audioAsset?: AudioAsset;
   profile: SongProfile | null;
+  /** 用户完成整首歌曲资料审核后设为 true，与逐字段勾选状态分开保存。 */
+  profileConfirmed: boolean;
   styleOptions: StyleOption[];
+  /** 确定性生成的音乐骨架，供情绪画像和模板参数使用。 */
+  audiomap?: AudioMap;
   renderJobs: RenderJob[];
+  /** 此歌曲下次导出的自定义时长；新任务默认为 20 秒。 */
+  renderDurationSeconds: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** 仅低置信、未知或空值字段需要用户逐项重点复核。 */
+export function profileFieldNeedsFocusedReview(field: Pick<SongField<string | number>, 'value' | 'confidence' | 'confirmed'>): boolean {
+  const empty = field.value === null || (typeof field.value === 'string' && field.value.trim().length === 0);
+  return empty || field.confidence === 'low' || field.confidence === 'unknown';
+}
+
+/** 判断所有需要重点复核的歌曲资料字段是否已处理。 */
+export function areFocusedProfileFieldsReviewed(profile: SongProfile): boolean {
+  return Object.values(profile).every((field) => !profileFieldNeedsFocusedReview(field) || field.confirmed);
+}
+
+/** 生成稳定的歌曲资料指纹，以便在请求期间资料变化时拒绝模型响应。 */
+export function songProfileFingerprint(profile: SongProfile): string {
+  return JSON.stringify(Object.entries(profile).map(([key, field]) => [key, field.value]));
+}
+
+/** 根据歌曲资料、风格和作业状态推导当前对用户最有意义的阶段。 */
+export function getSongTaskStatus(task: SongTask): SongTaskStatus {
+  if (task.status === 'recognizing') return 'recognizing';
+  const latestJobsByStyle = new Map<string, RenderJob>();
+  for (const job of task.renderJobs) {
+    const previous = latestJobsByStyle.get(job.styleOptionId);
+    if (!previous || Date.parse(job.createdAt) >= Date.parse(previous.createdAt)) latestJobsByStyle.set(job.styleOptionId, job);
+  }
+  const latestJobs = [...latestJobsByStyle.values()];
+  if (latestJobs.some((job) => job.status === 'planning' || job.status === 'queued' || job.status === 'rendering' || job.status === 'validating')) return 'rendering';
+  if (latestJobs.some((job) => job.status === 'failed')) return 'failed';
+  const allProfileFieldsReviewed = Boolean(task.profile && areFocusedProfileFieldsReviewed(task.profile));
+  if (latestJobs.length > 0 && latestJobs.every((job) => job.status === 'completed') && task.profileConfirmed && allProfileFieldsReviewed) return 'completed';
+  if (task.profile && (!task.profileConfirmed || !allProfileFieldsReviewed)) return 'review-required';
+  if (task.styleOptions.some((style) => !style.stale)) return 'styles-ready';
+  if (task.profileConfirmed && task.profile) return 'profile-confirmed';
+  if (task.scoreAssets.length > 0 || task.audioAsset) return 'images-added';
+  return task.status === 'failed' ? 'failed' : 'created';
 }
 
 export interface WorkspaceState {
   schemaVersion: 1;
   workspaceId: string;
   tasks: SongTask[];
+  resources: ResourceAsset[];
+  promptVideoJobs: PromptVideoJob[];
   selectedTaskId: string | null;
   updatedAt: string;
 }
