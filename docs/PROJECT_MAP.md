@@ -8,6 +8,8 @@ Loop Studio 是一个 Electron 桌面工作台：围绕每首歌创建独立任�
 
 当前项目采用 Electron、React、TypeScript、Zod 和 Remotion。主要产品目标与验收要求见 [PRD](./PRD.md)，模块设计见 [设计说明](./sdd/001-background-loop-video/design.md)，日常启动和检查命令见 [README](../README.md)。
 
+当前代码对应 SDD-001 的实现基线；已确认的下一阶段是 [SDD-002：视频内容规划与渲染路线选择](./sdd/002-visual-content-planning/spec.md)，尚未实现。目标是先确认画面具体内容、静动态元素、素材和循环动效，再按元素选择技术实现，最后编译和渲染。
+
 ## 一眼看懂数据流
 
 ```mermaid

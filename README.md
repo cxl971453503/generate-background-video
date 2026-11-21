@@ -26,6 +26,10 @@ npm run build
 4. 用户选择一种方案并设置 5–60 秒导出时长。固定的 `LoopBackground` composition 读取规格 props，由本地参数化模板绘制；LLM 不生成或执行 Remotion 代码。
 5. 导出 H.264 MP4；视频旁保存 `.emotion_profile.json`、`.visual_spec.json`、可用的 `.audiomap.json` 和 `.meta.json`。输出保存在系统“视频\Loop Studio”目录。
 
+## 下一阶段开发方向
+
+当前代码仍按 SDD-001 流程直接生成视觉规格。下一阶段 SDD-002 会先规划并确认视频内容，逐元素明确静态/动态表现、素材和动效循环，再选择当前可用的实现路线并编译为 Remotion 规格。详见 [SDD-002 规格](docs/sdd/002-visual-content-planning/spec.md) 和 [SDD-002 任务列表](docs/sdd/002-visual-content-planning/tasks.md)。
+
 ## 渲染验证
 
 ```powershell
@@ -34,4 +38,4 @@ npm run verify:render
 
 验证默认方案、暖色几何和暗色网格三组规格，检查非法规格回退、实际首尾帧 MAE（小于 2/255），并导出 2 秒 H.264 冒烟视频验证编码、分辨率和帧率。
 
-Remotion 发布授权需在确定运营主体和分发方式后按官方当前条款复核。项目导航见 [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)，产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。
+Remotion 发行许可需在产品开发完成、进入发行准备阶段后，按实际运营主体和分发方式复核当前条款。项目导航见 [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)，产品需求与模块验收记录见 [docs/PRD.md](docs/PRD.md) 和 [docs/sdd/001-background-loop-video/tasks.md](docs/sdd/001-background-loop-video/tasks.md)。
