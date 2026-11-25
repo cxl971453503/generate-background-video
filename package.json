@@ -5,10 +5,13 @@
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "dev": "electron-vite dev",
     "build": "electron-vite build && node scripts/build-remotion-template.mjs",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit",
+    "verify:content-plan": "node scripts/verify-content-plan-contract.mjs",
     "verify:render": "node scripts/verify-render.mjs"
   },
   "dependencies": {
@@ -30,6 +33,7 @@
     "@vitejs/plugin-react": "6.3.0",
     "electron": "45.3.2",
     "electron-vite": "6.0.0",
+    "prettier": "3.10.1",
     "vite": "8.0.1"
   }
 }

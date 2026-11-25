@@ -1,10 +1,14 @@
-import type {AudioMap} from '../shared/visual-spec';
+import type { AudioMap } from "../shared/visual-spec";
 
 const fftSize = 1024;
 const spectrumBandCount = 16;
 
 /** 快速 radix-2 FFT 后折算 16 个对数频段的平均幅度。 */
-function calculateSpectrumBands(channels: Float32Array[], start: number, sampleRate: number) {
+function calculateSpectrumBands(
+  channels: Float32Array[],
+  start: number,
+  sampleRate: number,
+) {
   const real = new Float64Array(fftSize);
   const imaginary = new Float64Array(fftSize);
   const channelCount = Math.max(1, channels.length);
@@ -12,7 +16,7 @@ function calculateSpectrumBands(channels: Float32Array[], start: number, sampleR
     let sample = 0;
     for (const channel of channels) sample += channel[start + index] ?? 0;
     const hann = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / (fftSize - 1));
-    real[index] = sample / channelCount * hann;
+    real[index] = (sample / channelCount) * hann;
   }
   for (let index = 1, reversed = 0; index < fftSize; index += 1) {
     let bit = fftSize >> 1;
@@ -20,7 +24,10 @@ function calculateSpectrumBands(channels: Float32Array[], start: number, sampleR
     reversed ^= bit;
     if (index < reversed) {
       [real[index], real[reversed]] = [real[reversed]!, real[index]!];
-      [imaginary[index], imaginary[reversed]] = [imaginary[reversed]!, imaginary[index]!];
+      [imaginary[index], imaginary[reversed]] = [
+        imaginary[reversed]!,
+        imaginary[index]!,
+      ];
     }
   }
   for (let size = 2; size <= fftSize; size *= 2) {
@@ -34,7 +41,8 @@ function calculateSpectrumBands(channels: Float32Array[], start: number, sampleR
         const evenIndex = block + offset;
         const oddIndex = evenIndex + halfSize;
         const oddReal = real[oddIndex]! * cosine - imaginary[oddIndex]! * sine;
-        const oddImaginary = real[oddIndex]! * sine + imaginary[oddIndex]! * cosine;
+        const oddImaginary =
+          real[oddIndex]! * sine + imaginary[oddIndex]! * cosine;
         real[oddIndex] = real[evenIndex]! - oddReal;
         imaginary[oddIndex] = imaginary[evenIndex]! - oddImaginary;
         real[evenIndex] = real[evenIndex]! + oddReal;
@@ -47,10 +55,17 @@ function calculateSpectrumBands(channels: Float32Array[], start: number, sampleR
   const maxFrequency = Math.min(16_000, nyquist);
   const bands: number[] = [];
   for (let band = 0; band < spectrumBandCount; band += 1) {
-    const low = minFrequency * (maxFrequency / minFrequency) ** (band / spectrumBandCount);
-    const high = minFrequency * (maxFrequency / minFrequency) ** ((band + 1) / spectrumBandCount);
-    const firstBin = Math.max(1, Math.floor(low * fftSize / sampleRate));
-    const lastBin = Math.min(fftSize / 2, Math.max(firstBin, Math.ceil(high * fftSize / sampleRate)));
+    const low =
+      minFrequency *
+      (maxFrequency / minFrequency) ** (band / spectrumBandCount);
+    const high =
+      minFrequency *
+      (maxFrequency / minFrequency) ** ((band + 1) / spectrumBandCount);
+    const firstBin = Math.max(1, Math.floor((low * fftSize) / sampleRate));
+    const lastBin = Math.min(
+      fftSize / 2,
+      Math.max(firstBin, Math.ceil((high * fftSize) / sampleRate)),
+    );
     let power = 0;
     let count = 0;
     for (let bin = firstBin; bin <= lastBin; bin += 1) {
@@ -68,71 +83,167 @@ export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
   const hopSeconds = 0.1;
   const hopSamples = Math.max(1, Math.round(sampleRate * hopSeconds));
   const bins = Math.ceil(audio.length / hopSamples);
-  const channels = Array.from({length: audio.numberOfChannels}, (_, channel) => audio.getChannelData(channel));
-  const rawEnergy = Array.from({length: bins}, (_, bin) => {
+  const channels = Array.from(
+    { length: audio.numberOfChannels },
+    (_, channel) => audio.getChannelData(channel),
+  );
+  const rawEnergy = Array.from({ length: bins }, (_, bin) => {
     const start = bin * hopSamples;
     const end = Math.min(audio.length, start + hopSamples);
     let sum = 0;
     let count = 0;
     const stride = Math.max(1, Math.floor((end - start) / 2048));
-    for (const channel of channels) for (let index = start; index < end; index += stride) { const sample = channel[index] ?? 0; sum += sample * sample; count += 1; }
+    for (const channel of channels)
+      for (let index = start; index < end; index += stride) {
+        const sample = channel[index] ?? 0;
+        sum += sample * sample;
+        count += 1;
+      }
     return count ? Math.sqrt(sum / count) : 0;
   });
   const sortedEnergy = [...rawEnergy].sort((left, right) => left - right);
-  const scale = sortedEnergy[Math.min(sortedEnergy.length - 1, Math.floor(sortedEnergy.length * 0.95))] || 1;
+  const scale =
+    sortedEnergy[
+      Math.min(sortedEnergy.length - 1, Math.floor(sortedEnergy.length * 0.95))
+    ] || 1;
   const energy = rawEnergy.map((value) => Math.min(1, value / scale));
   const spectrumHopBins = Math.max(1, Math.round(0.25 / hopSeconds));
-  const rawSpectrum = Array.from({length: Math.ceil(bins / spectrumHopBins)}, (_, sampleIndex) => {
-    const bin = Math.min(bins - 1, sampleIndex * spectrumHopBins);
-    return {time: Number((bin * hopSeconds).toFixed(2)), bands: calculateSpectrumBands(channels, bin * hopSamples, sampleRate)};
-  });
-  const spectrumScales = Array.from({length: spectrumBandCount}, (_, band) => {
-    const values = rawSpectrum.map((sample) => sample.bands[band] ?? 0).sort((left, right) => left - right);
-    return values[Math.min(values.length - 1, Math.floor(values.length * 0.95))] || 1;
-  });
-  const spectrumCurve = rawSpectrum.map((sample) => ({time: sample.time, bands: sample.bands.map((value, band) => Number(Math.min(1, value / spectrumScales[band]!).toFixed(4)))}));
-  const flux = energy.map((value, index) => Math.max(0, value - (energy[index - 1] ?? value)));
-  const fluxMean = flux.reduce((sum, value) => sum + value, 0) / Math.max(1, flux.length);
-  const fluxVariance = flux.reduce((sum, value) => sum + (value - fluxMean) ** 2, 0) / Math.max(1, flux.length);
+  const rawSpectrum = Array.from(
+    { length: Math.ceil(bins / spectrumHopBins) },
+    (_, sampleIndex) => {
+      const bin = Math.min(bins - 1, sampleIndex * spectrumHopBins);
+      return {
+        time: Number((bin * hopSeconds).toFixed(2)),
+        bands: calculateSpectrumBands(channels, bin * hopSamples, sampleRate),
+      };
+    },
+  );
+  const spectrumScales = Array.from(
+    { length: spectrumBandCount },
+    (_, band) => {
+      const values = rawSpectrum
+        .map((sample) => sample.bands[band] ?? 0)
+        .sort((left, right) => left - right);
+      return (
+        values[Math.min(values.length - 1, Math.floor(values.length * 0.95))] ||
+        1
+      );
+    },
+  );
+  const spectrumCurve = rawSpectrum.map((sample) => ({
+    time: sample.time,
+    bands: sample.bands.map((value, band) =>
+      Number(Math.min(1, value / spectrumScales[band]!).toFixed(4)),
+    ),
+  }));
+  const flux = energy.map((value, index) =>
+    Math.max(0, value - (energy[index - 1] ?? value)),
+  );
+  const fluxMean =
+    flux.reduce((sum, value) => sum + value, 0) / Math.max(1, flux.length);
+  const fluxVariance =
+    flux.reduce((sum, value) => sum + (value - fluxMean) ** 2, 0) /
+    Math.max(1, flux.length);
   const onsetThreshold = fluxMean + Math.sqrt(fluxVariance) * 0.65;
   const onsetBins: number[] = [];
   for (let index = 1; index < flux.length - 1; index += 1) {
-    if (flux[index]! >= onsetThreshold && flux[index]! >= flux[index - 1]! && flux[index]! > flux[index + 1]! && (!onsetBins.length || (index - onsetBins[onsetBins.length - 1]!) * hopSeconds >= 0.16)) onsetBins.push(index);
+    if (
+      flux[index]! >= onsetThreshold &&
+      flux[index]! >= flux[index - 1]! &&
+      flux[index]! > flux[index + 1]! &&
+      (!onsetBins.length ||
+        (index - onsetBins[onsetBins.length - 1]!) * hopSeconds >= 0.16)
+    )
+      onsetBins.push(index);
   }
   const onsetBinSet = new Set(onsetBins);
-  const onsetSeries = Array.from({length: bins}, (_, index) => onsetBinSet.has(index) ? 1 : 0);
+  const onsetSeries = Array.from({ length: bins }, (_, index) =>
+    onsetBinSet.has(index) ? 1 : 0,
+  );
   let bestBpm = 96;
   let bestScore = 0;
-  for (let lag = Math.max(2, Math.round(60 / 180 / hopSeconds)); lag <= Math.round(60 / 60 / hopSeconds); lag += 1) {
+  for (
+    let lag = Math.max(2, Math.round(60 / 180 / hopSeconds));
+    lag <= Math.round(60 / 60 / hopSeconds);
+    lag += 1
+  ) {
     let score = 0;
-    for (let index = lag; index < onsetSeries.length; index += 1) score += onsetSeries[index]! * onsetSeries[index - lag]!;
-    if (score > bestScore) { bestScore = score; bestBpm = Math.round(60 / (lag * hopSeconds)); }
+    for (let index = lag; index < onsetSeries.length; index += 1)
+      score += onsetSeries[index]! * onsetSeries[index - lag]!;
+    if (score > bestScore) {
+      bestScore = score;
+      bestBpm = Math.round(60 / (lag * hopSeconds));
+    }
   }
   const durationSeconds = audio.duration;
-  const beats = Array.from({length: Math.ceil(durationSeconds * bestBpm / 60)}, (_, index) => Number((index * 60 / bestBpm).toFixed(4)));
+  const beats = Array.from(
+    { length: Math.ceil((durationSeconds * bestBpm) / 60) },
+    (_, index) => Number(((index * 60) / bestBpm).toFixed(4)),
+  );
   const downbeats = beats.filter((_, index) => index % 4 === 0);
   const curveStep = Math.max(1, Math.round(0.5 / hopSeconds));
-  const energyCurve = energy.filter((_, index) => index % curveStep === 0).map((value, index) => ({time: Number((index * curveStep * hopSeconds).toFixed(2)), energy: Number(value.toFixed(4))}));
-  const firstThird = energy.slice(0, Math.max(1, Math.floor(energy.length / 3)));
-  const lastThird = energy.slice(Math.floor(energy.length * 2 / 3));
-  const average = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
+  const energyCurve = energy
+    .filter((_, index) => index % curveStep === 0)
+    .map((value, index) => ({
+      time: Number((index * curveStep * hopSeconds).toFixed(2)),
+      energy: Number(value.toFixed(4)),
+    }));
+  const firstThird = energy.slice(
+    0,
+    Math.max(1, Math.floor(energy.length / 3)),
+  );
+  const lastThird = energy.slice(Math.floor((energy.length * 2) / 3));
+  const average = (values: number[]) =>
+    values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
   const energyDelta = average(lastThird) - average(firstThird);
-  const energyArc = energyDelta > 0.2 ? 'low_build_high_release_low' : energyDelta < -0.2 ? 'high_drop_low' : 'steady_mid';
-  const section = {id: 'sec_1', label: 'full', start_seconds: 0, end_seconds: durationSeconds, start_bar: 1, end_bar: Math.max(1, Math.round(durationSeconds * bestBpm / 240)), energy_mean: Number(average(energy).toFixed(4)), energy_peak: Number(Math.max(...energy.slice(0, 20_000)).toFixed(4)), spectral_flux_mean: Number(fluxMean.toFixed(4))};
-  const loopSeconds = Math.max(2, Number((16 * 60 / bestBpm).toFixed(2)));
-  const bpmConfidence = Math.max(0.15, Math.min(0.95, bestScore / Math.max(1, onsetBins.length) * 4));
+  const energyArc =
+    energyDelta > 0.2
+      ? "low_build_high_release_low"
+      : energyDelta < -0.2
+        ? "high_drop_low"
+        : "steady_mid";
+  const section = {
+    id: "sec_1",
+    label: "full",
+    start_seconds: 0,
+    end_seconds: durationSeconds,
+    start_bar: 1,
+    end_bar: Math.max(1, Math.round((durationSeconds * bestBpm) / 240)),
+    energy_mean: Number(average(energy).toFixed(4)),
+    energy_peak: Number(Math.max(...energy.slice(0, 20_000)).toFixed(4)),
+    spectral_flux_mean: Number(fluxMean.toFixed(4)),
+  };
+  const loopSeconds = Math.max(2, Number(((16 * 60) / bestBpm).toFixed(2)));
+  const bpmConfidence = Math.max(
+    0.15,
+    Math.min(0.95, (bestScore / Math.max(1, onsetBins.length)) * 4),
+  );
   return {
-    source: 'audio', duration_seconds: durationSeconds, bpm: bestBpm, bpm_confidence: Number(bpmConfidence.toFixed(3)),
-    beats, downbeats, sections: [section], energy_curve: energyCurve, spectrum_curve: spectrumCurve,
+    source: "audio",
+    duration_seconds: durationSeconds,
+    bpm: bestBpm,
+    bpm_confidence: Number(bpmConfidence.toFixed(3)),
+    beats,
+    downbeats,
+    sections: [section],
+    energy_curve: energyCurve,
+    spectrum_curve: spectrumCurve,
     onsets: onsetBins.map((index) => Number((index * hopSeconds).toFixed(3))),
-    summary_for_llm: {bpm: bestBpm, duration_seconds: durationSeconds, section_labels: ['full'], energy_arc: energyArc, recommended_loop_seconds: loopSeconds},
+    summary_for_llm: {
+      bpm: bestBpm,
+      duration_seconds: durationSeconds,
+      section_labels: ["full"],
+      energy_arc: energyArc,
+      recommended_loop_seconds: loopSeconds,
+    },
   };
 }
 
 /** 从工作台加载的本地 data URL 解码音频并生成音乐骨架。 */
 export async function analyzeAudioDataUrl(dataUrl: string): Promise<AudioMap> {
   const duration = await readAudioDuration(dataUrl);
-  if (!Number.isFinite(duration) || duration <= 0 || duration > 600) throw new Error('当前版本仅支持分析 10 分钟以内的音频');
+  if (!Number.isFinite(duration) || duration <= 0 || duration > 600)
+    throw new Error("当前版本仅支持分析 10 分钟以内的音频");
   const response = await fetch(dataUrl);
   const bytes = await response.arrayBuffer();
   const context = new AudioContext();
@@ -148,9 +259,17 @@ export async function analyzeAudioDataUrl(dataUrl: string): Promise<AudioMap> {
 async function readAudioDuration(dataUrl: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const audio = new Audio();
-    audio.preload = 'metadata';
-    audio.onloadedmetadata = () => { const duration = audio.duration; audio.removeAttribute('src'); audio.load(); resolve(duration); };
-    audio.onerror = () => { audio.removeAttribute('src'); reject(new Error('浏览器无法读取此音频格式')); };
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => {
+      const duration = audio.duration;
+      audio.removeAttribute("src");
+      audio.load();
+      resolve(duration);
+    };
+    audio.onerror = () => {
+      audio.removeAttribute("src");
+      reject(new Error("浏览器无法读取此音频格式"));
+    };
     audio.src = dataUrl;
   });
 }

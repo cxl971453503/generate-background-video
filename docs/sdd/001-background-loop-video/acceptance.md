@@ -25,4 +25,4 @@
 15. MP4 编码为 H.264，且 codec、时长、分辨率和帧率与 visual spec 一致。
 16. 成功任务生成 MP4、validated visual spec、可用 audiomap 和含 fallback 标记的 meta JSON。
 17. 含本地音频的视觉方案可以选择 `audio_visualizer`；柱状、波形和环形模式使用能量/频谱/BPM 数据响应，并通过首尾帧循环检查。
-17. `npm run typecheck`、`npm run build`、`npm run verify:render` 和 `git diff --check` 通过。
+18. `npm run typecheck`、`npm run build`、`npm run verify:render` 和 `git diff --check` 通过。

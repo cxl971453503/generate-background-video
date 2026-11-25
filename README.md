@@ -26,11 +26,17 @@ npm run build
 4. 用户选择一种方案并设置 5–60 秒导出时长。固定的 `LoopBackground` composition 读取规格 props，由本地参数化模板绘制；LLM 不生成或执行 Remotion 代码。
 5. 导出 H.264 MP4；视频旁保存 `.emotion_profile.json`、`.visual_spec.json`、可用的 `.audiomap.json` 和 `.meta.json`。输出保存在系统“视频\Loop Studio”目录。
 
-## 下一阶段开发方向
+## SDD-002 开发进度
 
-当前代码仍按 SDD-001 流程直接生成视觉规格。下一阶段 SDD-002 会先规划并确认视频内容，逐元素明确静态/动态表现、素材和动效循环，再选择当前可用的实现路线并编译为 Remotion 规格。详见 [SDD-002 规格](docs/sdd/002-visual-content-planning/spec.md) 和 [SDD-002 任务列表](docs/sdd/002-visual-content-planning/tasks.md)。
+SDD-002 的 VCP-01 至 VCP-07 已实现。歌曲与自由提示词均可在单独确认外发后，将已批准内容、技术路线和就绪素材编译为 VisualSpec；本地校验图层映射、可用原语、资源键、循环和输出规格。编译结果绑定来源指纹；确认渲染后进入固定 Remotion 队列，冻结 VisualSpec 和本地资源 ID，并执行循环接缝及 MP4 规格检查。详见 [SDD-002 规格](docs/sdd/002-visual-content-planning/spec.md) 和 [SDD-002 任务列表](docs/sdd/002-visual-content-planning/tasks.md)。
 
 ## 渲染验证
+
+```powershell
+npm run verify:content-plan
+```
+
+该检查覆盖 SDD-002 内容计划的静/动态字段、循环帧数与帧率、能力路线阻断、情绪证据来源和段落引用、候选实质差异、版本快照，以及自由提示词不携带歌曲音频来源。
 
 ```powershell
 npm run verify:render

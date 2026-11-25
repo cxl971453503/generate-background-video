@@ -11,10 +11,14 @@ export function mulberry32(seed: number) {
 /** 将组合 ID 稳定映射成无符号整数种子。 */
 export function hashStringToSeed(value: string) {
   let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) { hash ^= value.charCodeAt(index); hash = Math.imul(hash, 16777619); }
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
   return hash >>> 0;
 }
 
 /** 根据组合 ID 创建稳定随机源。 */
-export function createSeededRandom(value: string) { return mulberry32(hashStringToSeed(value)); }
-
+export function createSeededRandom(value: string) {
+  return mulberry32(hashStringToSeed(value));
+}
