@@ -4828,7 +4828,8 @@ function ModelSettingsPage({
   const [endpoint, setEndpoint] = useState("https://api.openai.com/v1");
   const [model, setModel] = useState("gpt-4o-mini");
   const [apiKey, setApiKey] = useState("");
-  const [visionConfigured, setVisionConfigured] = useState(false);
+  const [savedVisionSettings, setSavedVisionSettings] =
+    useState<VisionProviderSettings | null>(null);
   const [providers, setProviders] = useState<ModelProviderDraft[]>([]);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -4838,6 +4839,22 @@ function ModelSettingsPage({
   const [testState, setTestState] = useState<"success" | "warning" | "failed">(
     "success",
   );
+  const draftEndpoint = URL.canParse(endpoint) ? new URL(endpoint) : null;
+  const visionOriginChanged =
+    savedVisionSettings &&
+    draftEndpoint &&
+    draftEndpoint.origin !== new URL(savedVisionSettings.endpoint).origin;
+  const canReuseVisionKey =
+    savedVisionSettings?.apiKeyStatus === "configured" &&
+    draftEndpoint !== null &&
+    !visionOriginChanged;
+  const visionKeyRequiredMessage =
+    savedVisionSettings?.apiKeyStatus === "requires-reentry"
+      ? "已保存的 API Key 缺少有效的服务绑定，请重新输入并保存"
+      : savedVisionSettings?.apiKeyStatus === "configured" &&
+          visionOriginChanged
+        ? "服务地址已切换，请为新服务输入 API Key"
+        : null;
 
   useEffect(() => {
     void Promise.all([
@@ -4847,7 +4864,7 @@ function ModelSettingsPage({
       .then(([visionSettings, imageSettings]) => {
         setEndpoint(visionSettings.endpoint);
         setModel(visionSettings.model);
-        setVisionConfigured(visionSettings.apiKeyConfigured);
+        setSavedVisionSettings(visionSettings);
         const imageProviders = Array.isArray(imageSettings?.providers)
           ? imageSettings.providers
           : [];
@@ -4930,8 +4947,12 @@ function ModelSettingsPage({
 
   /** 保存识谱配置和所有图片服务配置，并清空界面中的临时密钥。 */
   async function save() {
-    setSaving(true);
     setSaveMessage(null);
+    if (visionKeyRequiredMessage && !apiKey.trim()) {
+      onError(visionKeyRequiredMessage);
+      return;
+    }
+    setSaving(true);
     onError(null);
     try {
       const imageSettings = await window.songApp.updateImageProviderSettings(
@@ -4958,7 +4979,7 @@ function ModelSettingsPage({
         });
       setEndpoint(visionSettings.endpoint);
       setModel(visionSettings.model);
-      setVisionConfigured(visionSettings.apiKeyConfigured);
+      setSavedVisionSettings(visionSettings);
       setApiKey("");
       setSaveMessage("模型设置已保存");
       onError(null);
@@ -5017,7 +5038,10 @@ function ModelSettingsPage({
           </label>
           <label className="settings-field model-settings-key">
             API Key{" "}
-            {visionConfigured && <small>（已安全保存，留空则保持不变）</small>}
+            {canReuseVisionKey && <small>（已保存，留空继续使用）</small>}
+            {visionKeyRequiredMessage && (
+              <small>{visionKeyRequiredMessage}</small>
+            )}
             <input
               className="text-input"
               type="password"
@@ -5027,7 +5051,7 @@ function ModelSettingsPage({
                 setTestMessage(null);
                 setSaveMessage(null);
               }}
-              placeholder={visionConfigured ? "已配置" : "输入 API Key"}
+              placeholder={canReuseVisionKey ? "已配置" : "输入 API Key"}
             />
           </label>
         </div>
@@ -5236,7 +5260,13 @@ function ModelSettingsPage({
         <button
           className="secondary-button"
           onClick={() => void testConnection()}
-          disabled={testing || saving || (!visionConfigured && !apiKey.trim())}
+          disabled={
+            !loaded ||
+            testing ||
+            saving ||
+            !draftEndpoint ||
+            (!canReuseVisionKey && !apiKey.trim())
+          }
         >
           {testing ? "测试中…" : "测试识谱连接"}
         </button>

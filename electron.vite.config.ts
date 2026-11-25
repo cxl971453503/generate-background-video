@@ -5,8 +5,21 @@ import { defineConfig } from "electron-vite";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 
-export default defineConfig({
+const rendererCsp = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  // 资源服务器在回环地址使用动态端口，简谱和音频通过 IPC 返回 data URL。
+  "img-src 'self' data: http://127.0.0.1:*",
+  "media-src data: http://127.0.0.1:*",
+  "connect-src data:",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
+
+export default defineConfig(({ command }) => ({
   main: {
+    define: { __ALLOW_DEV_RENDERER__: JSON.stringify(command === "serve") },
     build: {
       // 由 electron-vite 内建配置将 Node 依赖标记为 external。
       externalizeDeps: true,
@@ -25,6 +38,25 @@ export default defineConfig({
   },
   renderer: {
     root: resolve(root, "src/renderer"),
-    plugins: [react()],
+    server: { host: "127.0.0.1" },
+    plugins: [
+      react(),
+      {
+        name: "renderer-production-csp",
+        apply: "build",
+        transformIndexHtml() {
+          return [
+            {
+              tag: "meta",
+              attrs: {
+                "http-equiv": "Content-Security-Policy",
+                content: rendererCsp,
+              },
+              injectTo: "head-prepend",
+            },
+          ];
+        },
+      },
+    ],
   },
-});
+}));

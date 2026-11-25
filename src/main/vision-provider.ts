@@ -1,5 +1,5 @@
 import { app, safeStorage } from "electron";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -92,13 +92,20 @@ type PersistedSettings = {
   endpoint: string;
   model: string;
   encryptedApiKey: string;
+  apiKeyOrigin?: string;
 };
 /** 返回识谱服务配置文件的本地路径。 */
 const settingsPath = () =>
   join(app.getPath("userData"), "vision-provider.json");
 const pendingReviews = new Map<
   string,
-  { taskId: string; scoreAssetIds: string[]; expiresAt: number }
+  {
+    taskId: string;
+    scoreAssetIds: string[];
+    endpoint: string;
+    model: string;
+    expiresAt: number;
+  }
 >();
 const pendingStyleReviews = new Map<
   string,
@@ -209,10 +216,36 @@ function normalizedEndpoint(value: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
-/** 使用系统安全存储解密 API Key，明文只在主进程请求期间存在。 */
-async function decryptApiKey(settings: PersistedSettings): Promise<string> {
+function describeSettings(settings: PersistedSettings): VisionProviderSettings {
+  const { endpoint, model, encryptedApiKey, apiKeyOrigin } = settings;
+  const apiKeyStatus = !encryptedApiKey
+    ? "missing"
+    : apiKeyOrigin === new URL(endpoint).origin
+      ? "configured"
+      : "requires-reentry";
+  return { endpoint, model, apiKeyStatus };
+}
+
+function assertStoredApiKeyOrigin(
+  settings: PersistedSettings,
+  endpoint: string,
+) {
   if (!settings.encryptedApiKey)
     throw new Error("请先在“识谱服务设置”中配置服务和 API Key");
+  if (settings.apiKeyOrigin !== new URL(settings.endpoint).origin)
+    throw new Error(
+      "已保存的识谱 API Key 缺少有效的服务绑定，请重新输入并保存",
+    );
+  if (settings.apiKeyOrigin !== new URL(endpoint).origin)
+    throw new Error("识谱服务地址已切换，请为新服务输入 API Key");
+}
+
+/** 使用系统安全存储解密已绑定到目标服务的 API Key。 */
+async function decryptApiKey(
+  settings: PersistedSettings,
+  endpoint = settings.endpoint,
+): Promise<string> {
+  assertStoredApiKeyOrigin(settings, endpoint);
   if (!safeStorage.isEncryptionAvailable())
     throw new Error("当前系统无法安全保存 API Key，请检查系统凭据服务");
   return safeStorage.decryptString(
@@ -222,12 +255,7 @@ async function decryptApiKey(settings: PersistedSettings): Promise<string> {
 
 /** 返回可展示的服务设置状态，不向 Renderer 暴露 API Key。 */
 export async function getVisionProviderSettings(): Promise<VisionProviderSettings> {
-  const settings = await readSettings();
-  return {
-    endpoint: settings.endpoint,
-    model: settings.model,
-    apiKeyConfigured: Boolean(settings.encryptedApiKey),
-  };
+  return describeSettings(await readSettings());
 }
 
 /** 将自由提示词转换成经过校验的模板规格；内置颜料画面可完全离线生成。 */
@@ -361,16 +389,28 @@ export async function updateVisionProviderSettings(input: {
     throw new Error("模型名称不能为空且不能超过 120 个字符");
   const current = await readSettings();
   let encryptedApiKey = current.encryptedApiKey;
+  let apiKeyOrigin = current.apiKeyOrigin;
   const apiKey = input.apiKey?.trim();
   if (apiKey) {
     if (!safeStorage.isEncryptionAvailable())
       throw new Error("当前系统无法安全保存 API Key，请检查系统凭据服务");
     encryptedApiKey = safeStorage.encryptString(apiKey).toString("base64");
+    apiKeyOrigin = new URL(endpoint).origin;
+  } else if (encryptedApiKey) {
+    assertStoredApiKeyOrigin(current, endpoint);
   }
-  const next = { endpoint, model, encryptedApiKey };
+  const next = { endpoint, model, encryptedApiKey, apiKeyOrigin };
+  const path = settingsPath();
+  const temporaryPath = `${path}.${randomUUID()}.tmp`;
   await mkdir(app.getPath("userData"), { recursive: true });
-  await writeFile(settingsPath(), JSON.stringify(next, null, 2), "utf8");
-  return { endpoint, model, apiKeyConfigured: Boolean(encryptedApiKey) };
+  try {
+    await writeFile(temporaryPath, JSON.stringify(next, null, 2), "utf8");
+    await rename(temporaryPath, path);
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => undefined);
+    throw error;
+  }
+  return describeSettings(next);
 }
 
 /** 只查询服务模型列表，确认网络与凭据可用，不上传简谱或发起生成请求。 */
@@ -383,12 +423,12 @@ export async function testVisionProviderConnection(input: {
   const model = input.model.trim();
   if (!model || model.length > 120)
     throw new Error("模型名称不能为空且不能超过 120 个字符");
-  const current = await readSettings();
-  const apiKey = input.apiKey?.trim() || (await decryptApiKey(current));
+  const apiKey =
+    input.apiKey?.trim() ||
+    (await decryptApiKey(await readSettings(), endpoint));
   let response: Response;
   try {
-    response = await fetch(`${endpoint}/models`, {
-      headers: { authorization: `Bearer ${apiKey}` },
+    response = await fetchVisionEndpoint(`${endpoint}/models`, apiKey, {
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
@@ -448,11 +488,13 @@ export async function prepareScoreRecognition(
       "此旧任务中有多张简谱图片，请删除多余图片并保留一张后再识谱",
     );
   const settings = await readSettings();
-  if (!settings.encryptedApiKey) throw new Error("请先配置识谱服务和 API Key");
+  assertStoredApiKeyOrigin(settings, settings.endpoint);
   const token = randomUUID();
   pendingReviews.set(token, {
     taskId,
     scoreAssetIds: task.scoreAssets.map((asset) => asset.id),
+    endpoint: settings.endpoint,
+    model: settings.model,
     expiresAt: Date.now() + 5 * 60 * 1000,
   });
   return {
@@ -486,7 +528,7 @@ export async function prepareStyleRecommendation(
   if (task.audioAsset && (!task.audiomap || task.audiomap.source !== "audio"))
     throw new Error("请先完成本地音频分析，再生成视觉方案");
   const settings = await readSettings();
-  if (!settings.encryptedApiKey) throw new Error("请先配置识谱服务和 API Key");
+  assertStoredApiKeyOrigin(settings, settings.endpoint);
   const token = randomUUID();
   const fieldLabels: Record<keyof SongProfile, string> = {
     songTitle: "曲名",
@@ -819,6 +861,7 @@ export async function prepareVisualSpecCompilation(input: {
     endpoint: settings.endpoint,
     model: settings.model,
     encryptedApiKey: settings.encryptedApiKey,
+    apiKeyOrigin: settings.apiKeyOrigin,
   });
   pendingVisualSpecCompilations.set(token, {
     taskId: input.taskId,
@@ -854,6 +897,7 @@ export async function compileConfirmedVisualSpec(
       endpoint: settings.endpoint,
       model: settings.model,
       encryptedApiKey: settings.encryptedApiKey,
+      apiKeyOrigin: settings.apiKeyOrigin,
     }) !== pending.settingsSnapshot
   )
     throw new Error("模型服务配置已变化，请重新查看规格编译确认");
@@ -1581,6 +1625,29 @@ export async function recommendSongStyles(taskId: string, token: string) {
   );
 }
 
+/** 请求已校验的服务地址，禁止凭据和请求内容随重定向发送。 */
+async function fetchVisionEndpoint(
+  url: string,
+  apiKey: string,
+  options: RequestInit,
+): Promise<Response> {
+  const headers = new Headers(options.headers);
+  headers.set("authorization", `Bearer ${apiKey}`);
+  const response = await fetch(url, {
+    ...options,
+    headers,
+    redirect: "manual",
+  });
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("识谱服务返回重定向，请在模型设置中填写最终服务地址");
+  }
+  return response;
+}
+
 /** 调用兼容 OpenAI Chat Completions 的模型，并提取严格 JSON 对象。 */
 async function requestJsonModel(
   endpoint: string,
@@ -1592,20 +1659,23 @@ async function requestJsonModel(
 ): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetch(`${endpoint.replace(/\/$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`,
+    response = await fetchVisionEndpoint(
+      `${endpoint.replace(/\/$/, "")}/chat/completions`,
+      apiKey,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.4,
+          response_format: { type: "json_object" },
+          messages: [{ role: "user", content: prompt }],
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
       },
-      body: JSON.stringify({
-        model,
-        temperature: 0.4,
-        response_format: { type: "json_object" },
-        messages: [{ role: "user", content: prompt }],
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    );
   } catch (error) {
     throw translateModelRequestError(
       error,
@@ -1709,6 +1779,11 @@ async function generateProfileFromScore(
     throw new Error("确认已失效，请重新发起识谱");
 
   const settings = await readSettings();
+  if (
+    settings.endpoint !== consent.endpoint ||
+    settings.model !== consent.model
+  )
+    throw new Error("识谱服务或模型已变更，请重新发起识谱");
   const apiKey = await decryptApiKey(settings);
   const workspace = await loadWorkspace();
   const task = workspace.tasks.find((item) => item.id === taskId);
@@ -1738,13 +1813,13 @@ async function generateProfileFromScore(
   );
   let payload: unknown;
   try {
-    const response = await fetch(
+    const response = await fetchVisionEndpoint(
       `${settings.endpoint.replace(/\/$/, "")}/chat/completions`,
+      apiKey,
       {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
           model: settings.model,

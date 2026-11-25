@@ -1460,7 +1460,8 @@ export async function getResourceFilePath(
 ): Promise<{ path: string; mimeType: string }> {
   const state = await loadWorkspace();
   const resource = state.resources.find((item) => item.id === resourceId);
-  if (!resource) throw new Error("找不到资源库文件");
+  if (!resource)
+    throw Object.assign(new Error("找不到资源库文件"), { code: "ENOENT" });
   const path = resolveResourcePath(resource);
   await stat(path);
   return { path, mimeType: resource.mimeType };

@@ -8,7 +8,7 @@ import {
 } from "electron";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { stat } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   createSongTask,
   deleteSongTask,
@@ -67,6 +67,9 @@ import {
 } from "./workspace-store";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
+declare const __ALLOW_DEV_RENDERER__: boolean;
+
+const rendererEntry = getRendererEntry();
 const sharedUserDataDirectory = join(
   app.getPath("appData"),
   "song-loop-studio",
@@ -74,15 +77,68 @@ const sharedUserDataDirectory = join(
 app.setPath("userData", sharedUserDataDirectory);
 let mainWindow: BrowserWindow | null = null;
 
+function getRendererEntry(): string {
+  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  if (__ALLOW_DEV_RENDERER__ && !app.isPackaged && devUrl) {
+    const url = URL.parse(devUrl);
+    if (
+      !url ||
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.hostname !== "127.0.0.1" ||
+      url.href !== `${url.origin}/`
+    ) {
+      throw new Error("开发页面必须使用 Vite 的本机回环地址");
+    }
+    return url.href;
+  }
+  return pathToFileURL(join(currentDirectory, "../renderer/index.html")).href;
+}
+
+function isTrustedRendererUrl(value: string): boolean {
+  const url = URL.parse(value);
+  if (!url) return false;
+  url.hash = "";
+  return url.href === rendererEntry;
+}
+
+/** 仅接受当前主窗口中受信任入口的顶层页面调用。 */
+function handleRendererRequest(
+  channel: string,
+  handler: (...args: unknown[]) => unknown,
+) {
+  ipcMain.handle(channel, (event, ...args: unknown[]) => {
+    const sender = mainWindow?.webContents;
+    if (!sender || sender !== event.sender || sender.isDestroyed()) {
+      throw new Error("应用窗口来源无效");
+    }
+    const frame = event.senderFrame;
+    if (
+      !frame ||
+      frame !== sender.mainFrame ||
+      !isTrustedRendererUrl(frame.url)
+    ) {
+      throw new Error("应用页面来源无效");
+    }
+    return handler(...args);
+  });
+}
+
 /** 将最新工作区推送给当前 Renderer，并返回同一份状态供 IPC 响应使用。 */
 function publishWorkspace(state: Awaited<ReturnType<typeof loadWorkspace>>) {
-  mainWindow?.webContents.send("workspace:changed", state);
+  const contents = mainWindow?.webContents;
+  if (
+    contents &&
+    !contents.isDestroyed() &&
+    isTrustedRendererUrl(contents.getURL())
+  ) {
+    contents.send("workspace:changed", state);
+  }
   return state;
 }
 
 /** 创建启用隔离上下文的主窗口并加载开发或打包后的 Renderer 页面。 */
 function createWindow() {
-  mainWindow = new BrowserWindow({
+  const window = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 900,
@@ -96,21 +152,38 @@ function createWindow() {
       sandbox: true,
     },
   });
+  mainWindow = window;
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
-  } else {
-    void mainWindow.loadFile(join(currentDirectory, "../renderer/index.html"));
-  }
-
-  mainWindow.on("closed", () => {
-    mainWindow = null;
+  const contents = window.webContents;
+  const guardNavigation = (
+    event: Electron.Event<{ url: string; isMainFrame: boolean }>,
+  ) => {
+    if (!event.isMainFrame || !isTrustedRendererUrl(event.url))
+      event.preventDefault();
+  };
+  const loadRenderer = () => {
+    void window.loadURL(rendererEntry).catch((error: unknown) => {
+      if (!window.isDestroyed()) console.error("应用页面加载失败", error);
+    });
+  };
+  contents.on("will-navigate", guardNavigation);
+  contents.on("will-frame-navigate", guardNavigation);
+  contents.on("will-redirect", guardNavigation);
+  // Chromium 的内部页面跳转可能先提交文档，再通知主进程。
+  contents.on("did-navigate", (_event, url) => {
+    if (!isTrustedRendererUrl(url)) loadRenderer();
   });
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+
+  window.on("closed", () => {
+    if (mainWindow === window) mainWindow = null;
+  });
+  loadRenderer();
 }
 
 app.whenReady().then(async () => {
   setWorkspacePublisher(publishWorkspace);
-  ipcMain.handle("docs:open-remotion", async (_event, docsPath: unknown) => {
+  handleRendererRequest("docs:open-remotion", async (docsPath: unknown) => {
     if (typeof docsPath !== "string" || !/^\/docs\/[a-z0-9/-]+$/.test(docsPath))
       throw new Error("Remotion 文档路径无效");
     await shell.openExternal(
@@ -118,15 +191,15 @@ app.whenReady().then(async () => {
     );
   });
   // 工作区读取及歌曲任务的增删改查 IPC；任务 ID 是唯一标识，显示名称允许重复。
-  ipcMain.handle("workspace:load", () => loadWorkspace());
-  ipcMain.handle("task:create", async (_event, title: unknown) => {
+  handleRendererRequest("workspace:load", () => loadWorkspace());
+  handleRendererRequest("task:create", async (title: unknown) => {
     if (typeof title !== "string" || title.length > 120)
       throw new Error("任务名称最多 120 个字符");
     return publishWorkspace(await createSongTask(title));
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "task:rename",
-    async (_event, taskId: unknown, title: unknown) => {
+    async (taskId: unknown, title: unknown) => {
       if (
         typeof taskId !== "string" ||
         typeof title !== "string" ||
@@ -137,21 +210,21 @@ app.whenReady().then(async () => {
       return publishWorkspace(await renameSongTask(taskId, title));
     },
   );
-  ipcMain.handle("task:select", async (_event, taskId: unknown) => {
+  handleRendererRequest("task:select", async (taskId: unknown) => {
     if (taskId !== null && typeof taskId !== "string")
       throw new Error("歌曲任务 ID 无效");
     return publishWorkspace(await selectSongTask(taskId));
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "task:delete",
-    async (_event, taskId: unknown, deleteMedia: unknown) => {
+    async (taskId: unknown, deleteMedia: unknown) => {
       if (typeof taskId !== "string" || typeof deleteMedia !== "boolean")
         throw new Error("歌曲任务 ID 无效");
       return publishWorkspace(await deleteSongTask(taskId, deleteMedia));
     },
   );
   // 音频只保存在本地任务目录，模型只接收用户确认的分析摘要。
-  ipcMain.handle("audio:import", async (_event, taskId: unknown) => {
+  handleRendererRequest("audio:import", async (taskId: unknown) => {
     if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
     if (!mainWindow) throw new Error("应用窗口不可用");
     const selection = await dialog.showOpenDialog(mainWindow, {
@@ -167,9 +240,9 @@ app.whenReady().then(async () => {
     publishWorkspace(result.state);
     return result;
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "audio:import-path",
-    async (_event, taskId: unknown, sourcePath: unknown) => {
+    async (taskId: unknown, sourcePath: unknown) => {
       if (typeof taskId !== "string" || typeof sourcePath !== "string")
         throw new Error("音频导入参数无效");
       const result = await importAudioFile(taskId, sourcePath);
@@ -177,17 +250,17 @@ app.whenReady().then(async () => {
       return result;
     },
   );
-  ipcMain.handle("audio:read", async (_event, taskId: unknown) => {
+  handleRendererRequest("audio:read", async (taskId: unknown) => {
     if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
     return loadAudioData(taskId);
   });
-  ipcMain.handle("audio:remove", async (_event, taskId: unknown) => {
+  handleRendererRequest("audio:remove", async (taskId: unknown) => {
     if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
     return publishWorkspace(await removeAudioAsset(taskId));
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "audiomap:save",
-    async (_event, taskId: unknown, audiomap: unknown) => {
+    async (taskId: unknown, audiomap: unknown) => {
       if (
         typeof taskId !== "string" ||
         !audiomap ||
@@ -198,7 +271,7 @@ app.whenReady().then(async () => {
     },
   );
   // 简谱导入由系统文件选择器完成，图片读取只允许按歌曲任务和资源 ID 查询。
-  ipcMain.handle("score:import", async (_event, taskId: unknown) => {
+  handleRendererRequest("score:import", async (taskId: unknown) => {
     if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
     if (!mainWindow) throw new Error("应用窗口不可用");
     const selection = await dialog.showOpenDialog(mainWindow, {
@@ -215,9 +288,9 @@ app.whenReady().then(async () => {
       await importScoreImages(taskId, selection.filePaths),
     );
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "score:import-paths",
-    async (_event, taskId: unknown, sourcePaths: unknown) => {
+    async (taskId: unknown, sourcePaths: unknown) => {
       if (
         typeof taskId !== "string" ||
         !Array.isArray(sourcePaths) ||
@@ -230,9 +303,9 @@ app.whenReady().then(async () => {
       );
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "score:replace",
-    async (_event, taskId: unknown, assetId: unknown) => {
+    async (taskId: unknown, assetId: unknown) => {
       if (typeof taskId !== "string" || typeof assetId !== "string")
         throw new Error("要替换的简谱图片参数无效");
       if (!mainWindow) throw new Error("应用窗口不可用");
@@ -251,24 +324,24 @@ app.whenReady().then(async () => {
       );
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "score:remove",
-    async (_event, taskId: unknown, assetId: unknown) => {
+    async (taskId: unknown, assetId: unknown) => {
       if (typeof taskId !== "string" || typeof assetId !== "string")
         throw new Error("要删除的简谱图片参数无效");
       return publishWorkspace(await removeScoreAsset(taskId, assetId));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "score:read",
-    async (_event, taskId: unknown, assetId: unknown) => {
+    async (taskId: unknown, assetId: unknown) => {
       if (typeof taskId !== "string" || typeof assetId !== "string")
         throw new Error("简谱图片参数无效");
       return loadScoreImage(taskId, assetId);
     },
   );
   // 资源库文件操作：资源与歌曲任务解耦，统一保存在当前本地工作区。
-  ipcMain.handle("resource:import", async () => {
+  handleRendererRequest("resource:import", async () => {
     if (!mainWindow) throw new Error("应用窗口不可用");
     const selection = await dialog.showOpenDialog(mainWindow, {
       title: "导入图片或视频到资源库",
@@ -284,9 +357,9 @@ app.whenReady().then(async () => {
       return { state: await loadWorkspace(), rejected: [], cancelled: true };
     return publishWorkspaceResult(await importResources(selection.filePaths));
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "resource:import-paths",
-    async (_event, sourcePaths: unknown) => {
+    async (sourcePaths: unknown) => {
       if (
         !Array.isArray(sourcePaths) ||
         sourcePaths.some((path) => typeof path !== "string")
@@ -295,17 +368,19 @@ app.whenReady().then(async () => {
       return publishWorkspaceResult(await importResources(sourcePaths));
     },
   );
-  ipcMain.handle("resource:url", async (_event, resourceId: unknown) => {
+  handleRendererRequest("resource:url", async (resourceId: unknown) => {
     if (typeof resourceId !== "string") throw new Error("资源 ID 无效");
     return getResourceUrl(resourceId);
   });
-  ipcMain.handle("resource:remove", async (_event, resourceId: unknown) => {
+  handleRendererRequest("resource:remove", async (resourceId: unknown) => {
     if (typeof resourceId !== "string") throw new Error("资源 ID 无效");
     return publishWorkspace(await removeResource(resourceId));
   });
   // 识谱服务配置、发送确认、识谱执行和字段资料保存。
-  ipcMain.handle("vision:get-settings", () => getVisionProviderSettings());
-  ipcMain.handle("vision:update-settings", async (_event, input: unknown) => {
+  handleRendererRequest("vision:get-settings", () =>
+    getVisionProviderSettings(),
+  );
+  handleRendererRequest("vision:update-settings", async (input: unknown) => {
     if (!input || typeof input !== "object")
       throw new Error("识谱服务设置无效");
     const values = input as {
@@ -326,7 +401,7 @@ app.whenReady().then(async () => {
       apiKey: values.apiKey as string | undefined,
     });
   });
-  ipcMain.handle("vision:test-connection", async (_event, input: unknown) => {
+  handleRendererRequest("vision:test-connection", async (input: unknown) => {
     if (!input || typeof input !== "object")
       throw new Error("识谱服务设置无效");
     const values = input as {
@@ -347,8 +422,8 @@ app.whenReady().then(async () => {
       apiKey: values.apiKey as string | undefined,
     });
   });
-  ipcMain.handle("image:get-settings", () => getImageProviderSettings());
-  ipcMain.handle("image:prepare-asset", async (_event, input: unknown) => {
+  handleRendererRequest("image:get-settings", () => getImageProviderSettings());
+  handleRendererRequest("image:prepare-asset", async (input: unknown) => {
     if (!input || typeof input !== "object")
       throw new Error("图片素材确认内容无效");
     const values = input as Record<string, unknown>;
@@ -369,12 +444,12 @@ app.whenReady().then(async () => {
       renderPlan: values.renderPlan,
     });
   });
-  ipcMain.handle("image:generate-asset", async (_event, token: unknown) => {
+  handleRendererRequest("image:generate-asset", async (token: unknown) => {
     if (typeof token !== "string") throw new Error("图片生成确认令牌无效");
     const resource = await generateConfirmedImageAsset(token);
     return { resource, state: publishWorkspace(await loadWorkspace()) };
   });
-  ipcMain.handle("image:update-settings", async (_event, input: unknown) => {
+  handleRendererRequest("image:update-settings", async (input: unknown) => {
     if (!Array.isArray(input))
       throw new Error("图片生成服务设置必须是配置列表");
     const valid = input.every((item) => {
@@ -395,23 +470,23 @@ app.whenReady().then(async () => {
     if (!valid) throw new Error("图片生成服务设置无效");
     return updateImageProviderSettings(input as ImageProviderConfigInput[]);
   });
-  ipcMain.handle(
+  handleRendererRequest(
     "vision:prepare-recognition",
-    async (_event, taskId: unknown) => {
+    async (taskId: unknown) => {
       if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
       return prepareScoreRecognition(taskId);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:prepare-recommendation",
-    async (_event, taskId: unknown) => {
+    async (taskId: unknown) => {
       if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
       return prepareStyleRecommendation(taskId);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "vision:recognize",
-    async (_event, taskId: unknown, token: unknown) => {
+    async (taskId: unknown, token: unknown) => {
       if (typeof taskId !== "string" || typeof token !== "string")
         throw new Error("识谱任务参数无效");
       const before = (await loadWorkspace()).tasks.find(
@@ -440,9 +515,9 @@ app.whenReady().then(async () => {
       }
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "task:save-profile",
-    async (_event, taskId: unknown, profile: unknown, confirmed: unknown) => {
+    async (taskId: unknown, profile: unknown, confirmed: unknown) => {
       if (
         typeof taskId !== "string" ||
         !profile ||
@@ -457,25 +532,25 @@ app.whenReady().then(async () => {
     },
   );
   // 风格推荐与选择只接受当前歌曲任务的风格 ID。
-  ipcMain.handle(
+  handleRendererRequest(
     "style:recommend",
-    async (_event, taskId: unknown, token: unknown) => {
+    async (taskId: unknown, token: unknown) => {
       if (typeof taskId !== "string" || typeof token !== "string")
         throw new Error("歌曲推荐参数无效");
       return publishWorkspace(await recommendSongStyles(taskId, token));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:plan-content",
-    async (_event, taskId: unknown, token: unknown) => {
+    async (taskId: unknown, token: unknown) => {
       if (typeof taskId !== "string" || typeof token !== "string")
         throw new Error("内容规划参数无效");
       return publishWorkspace(await planSongVisualContent(taskId, token));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:update-content-drafts",
-    async (_event, taskId: unknown, drafts: unknown) => {
+    async (taskId: unknown, drafts: unknown) => {
       if (typeof taskId !== "string" || !drafts || typeof drafts !== "object")
         throw new Error("内容方案编辑参数无效");
       return publishWorkspace(
@@ -483,9 +558,9 @@ app.whenReady().then(async () => {
       );
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:update-render-plan",
-    async (_event, taskId: unknown, renderPlan: unknown) => {
+    async (taskId: unknown, renderPlan: unknown) => {
       if (
         typeof taskId !== "string" ||
         !renderPlan ||
@@ -495,9 +570,9 @@ app.whenReady().then(async () => {
       return publishWorkspace(await updateSongRenderPlan(taskId, renderPlan));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "visual-spec:prepare-compilation",
-    async (_event, input: unknown) => {
+    async (input: unknown) => {
       if (!input || typeof input !== "object")
         throw new Error("VisualSpec 编译确认内容无效");
       const values = input as Record<string, unknown>;
@@ -521,9 +596,9 @@ app.whenReady().then(async () => {
       });
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "visual-spec:compile-confirmed",
-    async (_event, token: unknown) => {
+    async (token: unknown) => {
       if (typeof token !== "string")
         throw new Error("VisualSpec 编译确认令牌无效");
       const result = await compileConfirmedVisualSpec(token);
@@ -531,17 +606,17 @@ app.whenReady().then(async () => {
       return result;
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "prompt-video:plan-content",
-    async (_event, prompt: unknown, useConfiguredModel: unknown) => {
+    async (prompt: unknown, useConfiguredModel: unknown) => {
       if (typeof prompt !== "string" || typeof useConfiguredModel !== "boolean")
         throw new Error("提示词内容规划参数无效");
       return createPromptVisualContentDrafts(prompt, useConfiguredModel);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:select",
-    async (_event, taskId: unknown, styleIds: unknown) => {
+    async (taskId: unknown, styleIds: unknown) => {
       if (
         typeof taskId !== "string" ||
         !Array.isArray(styleIds) ||
@@ -552,14 +627,9 @@ app.whenReady().then(async () => {
       return publishWorkspace(await selectSongStyles(taskId, styleIds));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "style:update-intensity",
-    async (
-      _event,
-      taskId: unknown,
-      styleOptionId: unknown,
-      intensity: unknown,
-    ) => {
+    async (taskId: unknown, styleOptionId: unknown, intensity: unknown) => {
       if (
         typeof taskId !== "string" ||
         typeof styleOptionId !== "string" ||
@@ -572,10 +642,9 @@ app.whenReady().then(async () => {
     },
   );
   // 渲染 IPC 创建、取消作业；结果文件操作限定在应用视频目录内。
-  ipcMain.handle(
+  handleRendererRequest(
     "render:start",
     async (
-      _event,
       taskId: unknown,
       styleIds: unknown,
       durationSeconds: unknown,
@@ -598,17 +667,17 @@ app.whenReady().then(async () => {
       );
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "render:start-visual-plan",
-    async (_event, taskId: unknown, durationSeconds: unknown) => {
+    async (taskId: unknown, durationSeconds: unknown) => {
       if (typeof taskId !== "string" || typeof durationSeconds !== "number")
         throw new Error("已确认内容计划渲染参数无效");
       return enqueueSongVisualPlanRenderJob(taskId, durationSeconds);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "prompt-video:start-approved-plan",
-    async (_event, input: unknown) => {
+    async (input: unknown) => {
       if (!input || typeof input !== "object")
         throw new Error("自由提示词渲染参数无效");
       const values = input as Record<string, unknown>;
@@ -630,35 +699,34 @@ app.whenReady().then(async () => {
       return publishWorkspace(state);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "render:cancel",
-    async (_event, taskId: unknown, jobId: unknown) => {
+    async (taskId: unknown, jobId: unknown) => {
       if (typeof taskId !== "string" || typeof jobId !== "string")
         throw new Error("视频生成作业参数无效");
       return cancelSongRenderJob(taskId, jobId);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "render:show-output",
-    async (_event, taskId: unknown, jobId: unknown) => {
+    async (taskId: unknown, jobId: unknown) => {
       if (typeof taskId !== "string" || typeof jobId !== "string")
         throw new Error("视频生成作业参数无效");
       const outputPath = await getRenderOutputPath(taskId, jobId);
       shell.showItemInFolder(outputPath);
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "render:copy-output-path",
-    async (_event, taskId: unknown, jobId: unknown) => {
+    async (taskId: unknown, jobId: unknown) => {
       if (typeof taskId !== "string" || typeof jobId !== "string")
         throw new Error("视频生成作业参数无效");
       clipboard.writeText(await getRenderOutputPath(taskId, jobId));
     },
   );
-  ipcMain.handle(
+  handleRendererRequest(
     "prompt-video:start",
     async (
-      _event,
       prompt: unknown,
       durationSeconds: unknown,
       useConfiguredModel: unknown,
@@ -677,7 +745,7 @@ app.whenReady().then(async () => {
       return publishWorkspace(state);
     },
   );
-  ipcMain.handle("prompt-video:cancel", async (_event, jobId: unknown) => {
+  handleRendererRequest("prompt-video:cancel", async (jobId: unknown) => {
     if (typeof jobId !== "string") throw new Error("提示词视频作业 ID 无效");
     return cancelPromptVideoJob(jobId);
   });

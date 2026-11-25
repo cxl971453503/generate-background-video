@@ -79,7 +79,7 @@ export interface AudioImportResult {
 export interface VisionProviderSettings {
   endpoint: string;
   model: string;
-  apiKeyConfigured: boolean;
+  apiKeyStatus: "missing" | "configured" | "requires-reentry";
 }
 
 export type ImageProviderKind = "openai" | "cloudflare";

@@ -1,7 +1,7 @@
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import type { Server } from "node:http";
 import { getResourceFilePath } from "./workspace-store";
 
@@ -14,9 +14,8 @@ async function ensureServer(): Promise<string> {
   if (server && serverAddress) return serverAddress;
   accessToken = randomBytes(32).toString("hex");
   server = createServer(async (request, response) => {
-    const parts = new URL(request.url ?? "/", "http://127.0.0.1").pathname
-      .split("/")
-      .filter(Boolean);
+    const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+    const parts = url?.pathname.split("/").filter(Boolean) ?? [];
     if (
       parts.length !== 3 ||
       parts[0] !== accessToken ||
@@ -30,9 +29,17 @@ async function ensureServer(): Promise<string> {
       response.writeHead(405, { Allow: "GET, HEAD" }).end();
       return;
     }
+    let handle: FileHandle | undefined;
     try {
       const resource = await getResourceFilePath(parts[2]!);
-      const file = await stat(resource.path);
+      if (response.destroyed) return;
+      handle = await open(resource.path, "r");
+      const file = await handle.stat();
+      if (response.destroyed) return;
+      if (!file.isFile()) {
+        response.writeHead(404).end();
+        return;
+      }
       let start = 0;
       let end = file.size - 1;
       let status = 200;
@@ -69,10 +76,23 @@ async function ensureServer(): Promise<string> {
       if (status === 206)
         headers["Content-Range"] = `bytes ${start}-${end}/${file.size}`;
       response.writeHead(status, headers);
-      if (request.method === "HEAD") response.end();
-      else createReadStream(resource.path, { start, end }).pipe(response);
-    } catch {
-      response.writeHead(404).end();
+      if (request.method === "HEAD" || file.size === 0) {
+        response.end();
+        return;
+      }
+      await pipeline(handle.createReadStream({ start, end }), response);
+    } catch (error) {
+      if (response.destroyed || response.writableEnded) return;
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      response
+        .writeHead(code === "ENOENT" || code === "ENOTDIR" ? 404 : 500)
+        .end();
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
   });
   await new Promise<void>((resolve, reject) => {
