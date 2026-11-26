@@ -11,6 +11,8 @@ import type {
   ResourceAsset,
 } from "../shared/domain";
 import type { VisualSpec } from "../shared/visual-spec";
+import type { RenderTiming } from "../shared/loop-timing";
+import { fingerprintFile } from "./frozen-render";
 import {
   assetKeyForElement,
   getRenderPlanApprovalIssues,
@@ -25,6 +27,7 @@ import {
   findResourceByAssetKey,
   findResourceBySearchTerms,
   getPinnedResource,
+  getResourceFilePath,
   loadWorkspace,
   saveGeneratedImage,
 } from "./workspace-store";
@@ -648,6 +651,7 @@ export async function materializeVisualAssets(
   log: ImageGenerationLog = () => undefined,
   allowRemoteImageGeneration = false,
   approvedResourceIds?: Record<string, string>,
+  frozenAssets?: RenderTiming["assets"],
 ): Promise<{
   sources: Record<string, string>;
   durations: Record<string, number>;
@@ -716,6 +720,18 @@ export async function materializeVisualAssets(
     if (!resource) {
       skippedKeys.push(assetKey);
       continue;
+    }
+    if (frozenAssets) {
+      const approved = frozenAssets[assetKey];
+      const { path } = await getResourceFilePath(resource.id);
+      if (
+        !approved ||
+        approved.resourceId !== resource.id ||
+        approved.fingerprint !== (await fingerprintFile(path))
+      )
+        throw new Error(
+          `素材「${assetKey}」与已确认快照不一致，请重新编译并确认`,
+        );
     }
     sources[assetKey] = await getResourceUrl(resource.id);
     if (resource.durationSeconds)

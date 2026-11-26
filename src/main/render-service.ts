@@ -3,6 +3,7 @@ import { bundle } from "@remotion/bundler";
 import {
   getVideoMetadata,
   makeCancelSignal,
+  openBrowser,
   renderMedia,
   renderStill,
   selectComposition,
@@ -27,6 +28,13 @@ import { normalizeVisualSpec, validateVisualSpec } from "../shared/visual-spec";
 import { createPromptVisualSpec } from "../shared/prompt-spec";
 import { createVisualSpecFromPrompt } from "./vision-provider";
 import { materializeVisualAssets } from "./image-provider";
+import { validateFrozenRender } from "./frozen-render";
+import {
+  getVideoPlayback,
+  resolveAudioTiming,
+  resolveVideoTiming,
+} from "../shared/loop-timing";
+import type { LoopBackgroundProps } from "../video/lib/types";
 
 type Queue = { jobIds: string[]; running: boolean };
 const queues = new Map<string, Queue>();
@@ -167,36 +175,7 @@ async function publishPromptState(
   return state;
 }
 
-/** 比较逻辑首末帧的像素差，拒绝明显无法闭合的动画接缝。 */
-async function validateLoopBoundary(
-  serveUrl: string,
-  composition: Awaited<ReturnType<typeof selectComposition>>,
-  inputProps: Record<string, unknown>,
-  browserExecutable: string | undefined,
-) {
-  const [first, last] = await Promise.all([
-    renderStill({
-      serveUrl,
-      composition,
-      inputProps,
-      frame: 0,
-      imageFormat: "png",
-      output: null,
-      browserExecutable,
-    }),
-    renderStill({
-      serveUrl,
-      composition,
-      inputProps,
-      frame: composition.durationInFrames - 1,
-      imageFormat: "png",
-      output: null,
-      browserExecutable,
-    }),
-  ]);
-  if (!first.buffer || !last.buffer) throw new Error("无法读取视频循环接缝帧");
-  const firstImage = PNG.sync.read(first.buffer);
-  const lastImage = PNG.sync.read(last.buffer);
+function compareBoundaryFrames(firstImage: PNG, lastImage: PNG) {
   if (
     firstImage.width !== lastImage.width ||
     firstImage.height !== lastImage.height
@@ -219,12 +198,85 @@ async function validateLoopBoundary(
     }
     if (maximumChannelDifference > 40) changedPixels += 1;
   }
-  const averageChannelDifference = difference / (pixelCount * 3);
-  const changedPixelRatio = changedPixels / pixelCount;
-  if (averageChannelDifference >= 2 || changedPixelRatio > 0.16) {
-    throw new Error(
-      `视频循环接缝不连续（平均像素差 ${averageChannelDifference.toFixed(2)}/255，显著变化 ${Math.round(changedPixelRatio * 100)}%），请调整动画并重试`,
-    );
+  return {
+    average: difference / (pixelCount * 3),
+    ratio: changedPixels / pixelCount,
+  };
+}
+
+/** 在一个画面周期内检查每个素材回绕和混合窗口边界，并检查成片的首尾接点。 */
+async function validateLoopBoundary(
+  serveUrl: string,
+  composition: Awaited<ReturnType<typeof selectComposition>>,
+  inputProps: LoopBackgroundProps,
+  browserExecutable: string | undefined,
+  checkCancelled: () => void,
+) {
+  const { spec, timing, assetDurations, audiomap } = inputProps;
+  const totalFrames = composition.durationInFrames;
+  const loopFrames = spec.loop.loop_frames;
+  const boundaries = new Set([0]);
+  for (const element of spec.elements) {
+    if (element.type !== "video_asset") continue;
+    const key = String(element.params.asset_key);
+    const asset = timing?.assets[key];
+    const duration = assetDurations?.[key];
+    const video =
+      asset?.kind === "video"
+        ? asset.timing
+        : duration
+          ? resolveVideoTiming(loopFrames, spec.fps, duration)
+          : undefined;
+    if (!video) continue;
+    const { overlapOutputFrames } = getVideoPlayback(video);
+    if (!overlapOutputFrames) continue;
+    for (let frame = 0; frame < loopFrames; frame += video.periodFrames) {
+      boundaries.add(frame);
+      boundaries.add(frame + overlapOutputFrames);
+    }
+  }
+  if (spec.elements.some(({ type }) => type === "audio_visualizer")) {
+    const { seamFrames } = timing?.audio ?? resolveAudioTiming(spec, audiomap);
+    boundaries.add(seamFrames);
+    boundaries.add(loopFrames - seamFrames);
+  }
+  if (loopFrames < totalFrames) boundaries.add(loopFrames);
+  const browser = await openBrowser("chrome", { browserExecutable });
+  try {
+    const readFrame = async (frame: number) => {
+      checkCancelled();
+      const still = await renderStill({
+        serveUrl,
+        composition,
+        inputProps: { ...inputProps },
+        frame: (frame + totalFrames) % totalFrames,
+        imageFormat: "png",
+        output: null,
+        puppeteerInstance: browser,
+      });
+      if (!still.buffer) throw new Error("无法读取视频循环接缝帧");
+      return PNG.sync.read(still.buffer);
+    };
+    for (const boundary of [...boundaries].sort((a, b) => a - b)) {
+      const [before, left, right, after] = await Promise.all(
+        [-2, -1, 0, 1].map((offset) => readFrame(boundary + offset)),
+      );
+      const seam = compareBoundaryFrames(left!, right!);
+      const incoming = compareBoundaryFrames(before!, left!);
+      const outgoing = compareBoundaryFrames(right!, after!);
+      if (
+        seam.average >=
+          Math.max(2, 2 * Math.max(incoming.average, outgoing.average) + 0.5) ||
+        seam.ratio >
+          Math.max(0.16, 2 * Math.max(incoming.ratio, outgoing.ratio) + 0.02)
+      ) {
+        throw new Error(
+          `第 ${boundary} 帧处循环接缝变化过大（平均像素差 ${seam.average.toFixed(2)}/255），请调整动画或素材后重试`,
+        );
+      }
+    }
+  } finally {
+    await browser.close({ silent: true });
   }
 }
 
@@ -263,19 +315,25 @@ async function renderJob(taskId: string, jobId: string) {
   await log(`作业开始：固定模板库渲染，时长 ${context.job.durationSeconds} 秒`);
   if (!context.job.visualSpec)
     throw new Error("渲染作业缺少视觉规格，请重新生成视觉方案");
-  const normalized = normalizeVisualSpec(
-    context.job.visualSpec,
-    context.job.audiomap,
-  );
-  if (context.job.sourceRenderPlanId && normalized.issues.length)
-    throw new Error(
-      `已批准的 VisualSpec 在渲染前复核失败：${normalized.issues.map((issue) => issue.message).join("；")}`,
-    );
-  if (normalized.issues.length)
-    await log(
-      `视觉规格发现 ${normalized.issues.length} 项问题，已使用默认安全规格`,
-    );
-  const spec = normalized.spec;
+  let spec = context.job.visualSpec;
+  let usedRenderFallback = false;
+  const timing = context.job.sourceRenderPlanId
+    ? validateFrozenRender(
+        context.job.frozenRender,
+        spec,
+        context.job.audiomap,
+        context.job.assetResourceIds,
+      ).timing
+    : undefined;
+  if (!timing) {
+    const normalized = normalizeVisualSpec(spec, context.job.audiomap);
+    if (normalized.issues.length)
+      await log(
+        `视觉规格发现 ${normalized.issues.length} 项问题，已使用默认安全规格`,
+      );
+    spec = normalized.spec;
+    usedRenderFallback = normalized.fallback;
+  }
   const specCheck = validateVisualSpec(spec, context.job.audiomap);
   if (specCheck.issues.length)
     throw new Error(`视觉规格校验失败：${specCheck.issues[0]?.message}`);
@@ -284,6 +342,7 @@ async function renderJob(taskId: string, jobId: string) {
     log,
     context.job.allowRemoteImageGeneration === true,
     context.job.assetResourceIds,
+    timing?.assets,
   );
   if (materializedAssets.generatedKeys.length)
     await log(
@@ -294,12 +353,13 @@ async function renderJob(taskId: string, jobId: string) {
       `缺少 ${materializedAssets.skippedKeys.length} 个图片或视频素材，未匹配到本地文件的媒体层将跳过`,
     );
   const serveUrl = await getTemplateBundle();
-  const inputProps: Record<string, unknown> = {
+  const inputProps = {
     spec,
     audiomap: context.job.audiomap,
     audiomapSummary: context.job.audiomap?.summary_for_llm,
     assetSources: materializedAssets.sources,
     assetDurations: materializedAssets.durations,
+    timing,
   };
   let cancellation: ReturnType<typeof makeCancelSignal> | undefined;
   try {
@@ -326,12 +386,13 @@ async function renderJob(taskId: string, jobId: string) {
     )
       throw new Error("模板规格与渲染作业参数不一致");
     checkCancelled();
-    await log("开始检查首尾帧循环接缝");
+    await log("开始检查画面周期与素材混合接缝");
     await validateLoopBoundary(
       serveUrl,
       composition,
       inputProps,
       browserExecutable,
+      checkCancelled,
     );
     checkCancelled();
     await log("循环接缝检查通过，开始导出 H.264 视频");
@@ -441,9 +502,10 @@ async function renderJob(taskId: string, jobId: string) {
             sourceRenderPlanId: context.job.sourceRenderPlanId ?? null,
             sourceCompilerFingerprint:
               context.job.sourceCompilerFingerprint ?? null,
+            frozenRender: context.job.frozenRender ?? null,
             renderStatus: "success",
             fallbackUsed: Boolean(
-              context.job.fallbackUsed || normalized.fallback,
+              context.job.fallbackUsed || usedRenderFallback,
             ),
             fallbackReason: context.job.fallbackReason ?? null,
           },
@@ -494,7 +556,7 @@ async function renderPromptVideoJob(jobId: string) {
     await publishPromptState(jobId, { status: "planning", progress: 1 });
     let spec = initialJob.visualSpec;
     let planner = initialJob.planner;
-    if (initialJob.useConfiguredModel) {
+    if (initialJob.useConfiguredModel && !initialJob.sourceRenderPlanId) {
       await publishPromptState(jobId, { status: "planning", progress: 2 });
       const planned = await createVisualSpecFromPrompt(
         initialJob.prompt,
@@ -509,11 +571,20 @@ async function renderPromptVideoJob(jobId: string) {
     const checked = validateVisualSpec(spec);
     if (checked.issues.length)
       throw new Error(`视觉规格校验失败：${checked.issues[0]?.message}`);
+    const timing = initialJob.sourceRenderPlanId
+      ? validateFrozenRender(
+          initialJob.frozenRender,
+          spec,
+          undefined,
+          initialJob.assetResourceIds,
+        ).timing
+      : undefined;
     const materializedAssets = await materializeVisualAssets(
       spec,
       () => undefined,
       false,
       initialJob.assetResourceIds,
+      timing?.assets,
     );
     await publishPromptState(jobId, {
       status: "planning",
@@ -529,10 +600,11 @@ async function renderPromptVideoJob(jobId: string) {
     outputPath = join(outputDirectory, `prompt_${jobId}.mp4`);
     await mkdir(outputDirectory, { recursive: true });
     const serveUrl = await getTemplateBundle();
-    const inputProps: Record<string, unknown> = {
+    const inputProps = {
       spec,
       assetSources: materializedAssets.sources,
       assetDurations: materializedAssets.durations,
+      timing,
     };
     const browserExecutable = await getBrowserExecutable();
     checkCancelled();
@@ -557,6 +629,7 @@ async function renderPromptVideoJob(jobId: string) {
       composition,
       inputProps,
       browserExecutable,
+      checkCancelled,
     );
     checkCancelled();
     cancellation = makeCancelSignal();

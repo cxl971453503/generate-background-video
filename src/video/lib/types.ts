@@ -5,6 +5,7 @@ export type {
   ElementType,
   MotionPattern,
 } from "../../shared/visual-spec";
+import type { AudioClock, RenderTiming } from "../../shared/loop-timing";
 import type {
   AudioMap,
   VisualSpec,
@@ -17,10 +18,10 @@ export interface LoopBackgroundProps {
   audiomapSummary?: AudioMap["summary_for_llm"];
   assetSources?: Record<string, string>;
   assetDurations?: Record<string, number>;
+  timing?: RenderTiming;
 }
 export interface PrimitiveProps {
   element: VisualElement;
   spec: VisualSpec;
-  audioBpm?: number;
-  audioMap?: AudioMap;
+  audioClock: AudioClock;
 }

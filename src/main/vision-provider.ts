@@ -78,6 +78,7 @@ import {
   isLocalPaintPrompt,
 } from "../shared/prompt-spec";
 import {
+  freezeCompiledVisualSpec,
   getResourceFilePath,
   loadScoreImage,
   loadWorkspace,
@@ -1014,6 +1015,13 @@ export async function compileConfirmedVisualSpec(
     compilerEndpoint: settings.endpoint,
     compilerModel: settings.model,
     compiledAt,
+    frozenRender: await freezeCompiledVisualSpec(
+      compiled.visualSpec,
+      pending.contentPlan,
+      pending.renderPlan,
+      compilationAudiomap,
+      pending.taskId,
+    ),
   };
   const renderPlan = renderPlanSchema.parse({
     ...pending.renderPlan,

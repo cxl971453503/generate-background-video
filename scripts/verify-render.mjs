@@ -1,10 +1,13 @@
 import { bundle } from "@remotion/bundler";
 import {
+  RenderInternals,
   getVideoMetadata,
   renderMedia,
   renderStill,
   selectComposition,
 } from "@remotion/renderer";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { PNG } from "pngjs";
 import { z } from "zod";
 import { createServer } from "vite";
@@ -109,11 +112,13 @@ try {
   viteServer = await createServer({
     configFile: false,
     root: projectRoot,
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   const { createDefaultVisualSpec, normalizeVisualSpec, validateVisualSpec } =
     await viteServer.ssrLoadModule("/src/shared/visual-spec.ts");
+  const { resolveAudioTiming, resolveVideoTiming, getVideoPlayback } =
+    await viteServer.ssrLoadModule("/src/shared/loop-timing.ts");
   const { createPromptVisualSpec } = await viteServer.ssrLoadModule(
     "/src/shared/prompt-spec.ts",
   );
@@ -726,7 +731,7 @@ try {
   )
     throw new Error(`MP4 模板冒烟测试规格不符：${JSON.stringify(metadata)}`);
   const videoSpec = {
-    ...createDefaultVisualSpec(15, 30),
+    ...createDefaultVisualSpec(7, 30, { width: 320, height: 256 }),
     planned_assets: [
       {
         asset_key: "fixture_video",
@@ -763,11 +768,36 @@ try {
       },
     ],
   };
+  const videoTiming = resolveVideoTiming(
+    videoSpec.loop.loop_frames,
+    videoSpec.fps,
+    2,
+  );
+  const { overlapOutputFrames } = getVideoPlayback(videoTiming);
+  if (
+    videoTiming.periodFrames === videoSpec.loop.loop_frames ||
+    60 % videoTiming.periodFrames === 0
+  )
+    throw new Error("视频夹具必须覆盖源时长与素材周期不整除的情况");
   const videoInputProps = {
     assetSources: {
       fixture_video: `data:video/mp4;base64,${(await readFile(outputPath)).toString("base64")}`,
     },
-    assetDurations: { fixture_video: 2 },
+    timing: {
+      version: 1,
+      fps: 30,
+      totalFrames: 210,
+      loopFrames: 210,
+      audio: resolveAudioTiming(videoSpec),
+      assets: {
+        fixture_video: {
+          kind: "video",
+          resourceId: "fixture",
+          fingerprint: "a".repeat(64),
+          timing: videoTiming,
+        },
+      },
+    },
   };
   const videoComposition = await selectComposition({
     serveUrl,
@@ -809,6 +839,110 @@ try {
     throw new Error(
       `视频素材循环接缝超标：MAE ${videoLoopMeanDifference.toFixed(3)}/255，显著变化 ${(videoLoopChangedRatio * 100).toFixed(2)}%`,
     );
+  const videoFrame = async (frame) => {
+    const still = await renderStill({
+      serveUrl,
+      composition: videoComposition,
+      inputProps: { spec: videoSpec, ...videoInputProps },
+      frame,
+      imageFormat: "png",
+      output: null,
+      browserExecutable,
+    });
+    if (!still.buffer) throw new Error(`无法读取素材测试帧 ${frame}`);
+    return still.buffer;
+  };
+  const [internalLeft, internalRight, mixEndLeft, mixEndRight, nextMixEnd] =
+    await Promise.all(
+      [
+        videoTiming.periodFrames - 1,
+        videoTiming.periodFrames,
+        overlapOutputFrames - 1,
+        overlapOutputFrames,
+        videoTiming.periodFrames + overlapOutputFrames,
+      ].map(videoFrame),
+    );
+  const internalDifference = compareFrames(internalLeft, internalRight);
+  if (
+    internalDifference >= 2 ||
+    compareFrames(mixEndLeft, mixEndRight) >= 2 ||
+    compareFrames(videoFirst.buffer, internalRight) > 0.1 ||
+    compareFrames(mixEndRight, nextMixEnd) > 0.1
+  )
+    throw new Error(
+      `视频素材内部回绕或混合出口不连续：${internalDifference.toFixed(3)}/255`,
+    );
+  if (compareFrames(videoFirst.buffer, mixEndRight) <= 0.1)
+    throw new Error("视频素材夹具应能观察到素材播放，而非静止背景");
+
+  const seamOutput = join(temporaryDirectory, "video-asset-loop.mp4");
+  await renderMedia({
+    serveUrl,
+    composition: videoComposition,
+    inputProps: { spec: videoSpec, ...videoInputProps },
+    outputLocation: seamOutput,
+    codec: "h264",
+    concurrency: 2,
+    browserExecutable,
+  });
+  const { durationInFrames } = videoComposition;
+  const decodedFrameNumbers = [
+    ...new Set([
+      0,
+      durationInFrames - 1,
+      videoTiming.periodFrames - 1,
+      videoTiming.periodFrames,
+      overlapOutputFrames - 1,
+      overlapOutputFrames,
+    ]),
+  ].sort((a, b) => a - b);
+  const ffmpeg = RenderInternals.getExecutablePath({
+    type: "ffmpeg",
+    binariesDirectory: null,
+    indent: false,
+    logLevel: "error",
+  });
+  await promisify(execFile)(ffmpeg, [
+    "-v",
+    "error",
+    "-i",
+    seamOutput,
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "png",
+    "-threads:v",
+    "1",
+    "-start_number",
+    "0",
+    join(temporaryDirectory, "decoded-seam-%03d.png"),
+  ]);
+  const decodedFrames = new Map(
+    await Promise.all(
+      decodedFrameNumbers.map(async (frame) => [
+        frame,
+        await readFile(
+          join(
+            temporaryDirectory,
+            `decoded-seam-${String(frame).padStart(3, "0")}.png`,
+          ),
+        ),
+      ]),
+    ),
+  );
+  const encodedDifference = Math.max(
+    ...[durationInFrames, videoTiming.periodFrames, overlapOutputFrames].map(
+      (frame) =>
+        compareFrames(
+          decodedFrames.get(frame - 1),
+          decodedFrames.get(frame % durationInFrames),
+        ),
+    ),
+  );
+  if (encodedDifference >= 2)
+    throw new Error(
+      `编码后的素材循环接缝超标：${encodedDifference.toFixed(3)}/255`,
+    );
   console.log(
     JSON.stringify(
       {
@@ -821,6 +955,8 @@ try {
         videoAssetLoop: {
           meanFrameDifference: Number(videoLoopMeanDifference.toFixed(4)),
           changedPixelRatio: Number(videoLoopChangedRatio.toFixed(4)),
+          internalBoundaryDifference: Number(internalDifference.toFixed(4)),
+          encodedBoundaryDifference: Number(encodedDifference.toFixed(4)),
         },
         schemaValidation: "passed",
         localAudioAnalysis: {

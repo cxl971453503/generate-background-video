@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { getAudioFrame } from "../../shared/loop-timing";
 import { useLoopFrame, loopProgress } from "../lib/loop";
 import { resolveColor } from "../lib/palette";
 import type { PrimitiveProps } from "../lib/types";
@@ -7,9 +8,6 @@ type EnergySample = { time: number; energy: number };
 
 function clamp(value: number, min = 0, max = 1) {
   return Math.max(min, Math.min(max, value));
-}
-function wrap(value: number, length: number) {
-  return length <= 0 ? 0 : ((value % length) + length) % length;
 }
 
 function mixColor(first: string, second: string, amount: number) {
@@ -74,16 +72,15 @@ function liftColor(hex: string, targetLightness: number) {
   );
 }
 
-function sampleEnergy(curve: EnergySample[], time: number, duration: number) {
+function sampleEnergy(curve: EnergySample[], time: number) {
   if (!curve.length) return 0.18;
-  const normalizedTime = wrap(time, duration);
   if (curve.length === 1) return clamp(curve[0]!.energy);
   for (let index = 1; index < curve.length; index += 1) {
     const previous = curve[index - 1]!;
     const current = curve[index]!;
-    if (normalizedTime <= current.time) {
+    if (time <= current.time) {
       const span = Math.max(0.001, current.time - previous.time);
-      const amount = clamp((normalizedTime - previous.time) / span);
+      const amount = clamp((time - previous.time) / span);
       return clamp(
         previous.energy + (current.energy - previous.energy) * amount,
       );
@@ -95,7 +92,6 @@ function sampleEnergy(curve: EnergySample[], time: number, duration: number) {
 function sampleSpectrum(
   curve: Array<{ time: number; bands: number[] }>,
   time: number,
-  duration: number,
   count: number,
   fallbackEnergy: number,
   progress: number,
@@ -107,23 +103,18 @@ function sampleSpectrum(
           (0.62 + 0.38 * Math.sin(progress * Math.PI * 2 + index * 0.71)),
       ),
     );
-  const normalizedTime = wrap(time, duration);
   let low = 0;
   let high = curve.length - 1;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (curve[middle]!.time < normalizedTime) low = middle + 1;
+    if (curve[middle]!.time < time) low = middle + 1;
     else high = middle;
   }
   const upper = curve[low]!;
   const lower = curve[Math.max(0, low - 1)]!;
   const span = Math.max(0.001, upper.time - lower.time);
-  const amount = clamp((normalizedTime - lower.time) / span);
-  const seamWidth = Math.min(0.1, Math.max(0.015, 0.75 / duration));
-  const edgePosition = clamp(Math.min(progress, 1 - progress) / seamWidth);
-  const seamBlend = edgePosition * edgePosition * (3 - 2 * edgePosition);
+  const amount = clamp((time - lower.time) / span);
   const firstBands = curve[0]!.bands;
-  const lastBands = curve[curve.length - 1]!.bands;
   return Array.from({ length: count }, (_, index) => {
     const bandPosition =
       count <= 1
@@ -137,39 +128,11 @@ function sampleSpectrum(
       const second = bands[Math.min(bands.length - 1, bandIndex + 1)] ?? first;
       return first + (second - first) * bandMix;
     };
-    const current =
+    return clamp(
       sampleBand(lower.bands) +
-      (sampleBand(upper.bands) - sampleBand(lower.bands)) * amount;
-    const seamValue = (sampleBand(firstBands) + sampleBand(lastBands)) / 2;
-    return clamp(seamValue + (current - seamValue) * seamBlend);
+        (sampleBand(upper.bands) - sampleBand(lower.bands)) * amount,
+    );
   });
-}
-
-function nearestEventPulse(
-  events: number[],
-  time: number,
-  duration: number,
-  widthSeconds: number,
-) {
-  if (!events.length) return 0;
-  let low = 0;
-  let high = events.length;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (events[middle]! < time) low = middle + 1;
-    else high = middle;
-  }
-  const candidates = [
-    events[low],
-    events[low - 1],
-    events[0],
-    events[events.length - 1],
-  ].filter((event): event is number => event !== undefined);
-  const closest = candidates.reduce((best, event) => {
-    const direct = Math.abs(event - time);
-    return Math.min(best, direct, duration - direct);
-  }, duration);
-  return clamp(1 - closest / widthSeconds);
 }
 
 function buildWavePath(
@@ -182,14 +145,14 @@ function buildWavePath(
 ) {
   return Array.from({ length: points }, (_, index) => {
     const x = (index / Math.max(1, points - 1)) * width;
-    const wavePhase = (index / Math.max(1, points - 1)) * Math.PI * 8 + phase;
+    const wavePhase = (index / Math.max(1, points - 1)) * Math.PI * 8;
     const envelope =
       0.42 + 0.58 * Math.sin((index / Math.max(1, points - 1)) * Math.PI);
     const y =
       centerY +
-      (Math.sin(wavePhase) * 0.72 +
-        Math.sin(wavePhase * 2.1 + 0.7) * 0.18 +
-        Math.sin(wavePhase * 3.6 + 1.2) * 0.1) *
+      (Math.sin(wavePhase + phase) * 0.72 +
+        Math.sin(wavePhase * 2.1 + phase + 0.7) * 0.18 +
+        Math.sin(wavePhase * 3.6 + phase + 1.2) * 0.1) *
         amplitude *
         (0.2 + energy * 0.8) *
         envelope;
@@ -201,7 +164,7 @@ function buildWavePath(
 export function AudioVisualizerLayer({
   element,
   spec,
-  audioMap,
+  audioClock,
 }: PrimitiveProps) {
   const { width, height } = spec.resolution;
   const params = element.params;
@@ -245,59 +208,54 @@ export function AudioVisualizerLayer({
   );
   const localFrame = useLoopFrame(spec.loop.loop_frames);
   const progress = loopProgress(localFrame, spec.loop.loop_frames);
-  const loopSeconds = spec.loop.loop_frames / spec.fps;
-  const audioDuration = Math.max(
-    0.1,
-    audioMap?.duration_seconds ?? loopSeconds,
+  const frame = getAudioFrame(
+    audioClock,
+    localFrame,
+    spec.fps,
+    spec.loop.loop_frames,
   );
-  const time = progress * audioDuration;
-  const energy = sampleEnergy(
-    audioMap?.energy_curve ?? [],
-    time,
-    audioDuration,
-  );
-  const bpm = audioMap?.bpm ?? 96;
-  const beatsPerLoop = Math.max(1, Math.round((loopSeconds * bpm) / 60));
-  const beatPhase = progress * Math.PI * 2 * beatsPerLoop;
-  const beatPulse = 0.5 + 0.5 * Math.sin(beatPhase - Math.PI / 2);
-  const energyCurve = audioMap?.energy_curve ?? [];
+  const { sourceSeconds: time, seamBlend, onsetPulse } = frame;
+  const { startSeconds } = audioClock.timing;
+  const beatPhase = frame.beatPhase * Math.PI * 2;
+  const beatPulse = 0.5 + 0.5 * Math.cos(beatPhase);
+  const energyCurve = audioClock.map?.energy_curve ?? [];
+  const energy = sampleEnergy(energyCurve, time);
   const seamEnergy =
-    ((energyCurve[0]?.energy ?? energy) +
-      (energyCurve[energyCurve.length - 1]?.energy ?? energy)) /
+    (sampleEnergy(energyCurve, startSeconds) +
+      sampleEnergy(energyCurve, audioClock.end)) /
     2;
-  const seamWidth = Math.min(0.1, Math.max(0.015, 0.75 / audioDuration));
-  const edgePosition = clamp(Math.min(progress, 1 - progress) / seamWidth);
-  const seamBlend = edgePosition * edgePosition * (3 - 2 * edgePosition);
   const smoothEnergy = seamEnergy + (energy - seamEnergy) * seamBlend;
-  const onsetPulse = nearestEventPulse(
-    audioMap?.onsets ?? [],
-    time,
-    audioDuration,
-    0.14,
-  );
-  const seamOnset =
-    (nearestEventPulse(audioMap?.onsets ?? [], 0, audioDuration, 0.14) +
-      nearestEventPulse(
-        audioMap?.onsets ?? [],
-        audioDuration,
-        audioDuration,
-        0.14,
-      )) /
-    2;
-  const smoothOnset = seamOnset + (onsetPulse - seamOnset) * seamBlend;
   const reactiveEnergy = clamp(
-    smoothEnergy * (1 - smoothing * 0.3) +
-      beatPulse * 0.18 +
-      smoothOnset * 0.24,
+    smoothEnergy * (1 - smoothing * 0.3) + beatPulse * 0.18 + onsetPulse * 0.24,
   );
+  const spectrumCurve = audioClock.map?.spectrum_curve ?? [];
   const spectrum = sampleSpectrum(
-    audioMap?.spectrum_curve ?? [],
+    spectrumCurve,
     time,
-    audioDuration,
     barCount,
     reactiveEnergy,
     progress,
   );
+  if (spectrumCurve.length && seamBlend < 1) {
+    const startBands = sampleSpectrum(
+      spectrumCurve,
+      startSeconds,
+      barCount,
+      reactiveEnergy,
+      0,
+    );
+    const endBands = sampleSpectrum(
+      spectrumCurve,
+      audioClock.end,
+      barCount,
+      reactiveEnergy,
+      0,
+    );
+    for (let index = 0; index < spectrum.length; index++) {
+      const seamBand = (startBands[index]! + endBands[index]!) / 2;
+      spectrum[index] = seamBand + (spectrum[index]! - seamBand) * seamBlend;
+    }
+  }
   const bars = useMemo(
     () => Array.from({ length: barCount }, (_, index) => index),
     [barCount],

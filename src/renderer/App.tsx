@@ -1204,11 +1204,17 @@ function PromptVideoPage({
         contentPlanDraft.candidates.selectedCandidateId,
     )?.plan;
     const renderPlan = contentPlanDraft?.renderPlan;
-    if (!selectedPlan || !renderPlan || selectedPlan.status !== "approved")
+    const timing = renderPlan?.compilerSnapshot?.frozenRender?.timing;
+    if (
+      !selectedPlan ||
+      !renderPlan ||
+      selectedPlan.status !== "approved" ||
+      !timing
+    )
       return;
     if (
       !window.confirm(
-        `将使用已批准的 ${renderPlan.compiledVisualSpec?.elements.length ?? 0} 个画面图层生成 ${durationSeconds} 秒视频。素材只从当前本地资源库读取，不会在渲染时调用外部服务。继续吗？`,
+        `将使用已批准的 ${renderPlan.compiledVisualSpec?.elements.length ?? 0} 个画面图层生成 ${durationSeconds} 秒视频，画面周期为 ${timing.loopFrames} 帧。素材使用已确认的本地资源库文件。继续吗？`,
       )
     )
       return;
@@ -1260,6 +1266,7 @@ function PromptVideoPage({
   );
   const promptSpecCompiled = Boolean(
     contentPlanDraft?.renderPlan?.compilerStatus === "ready" &&
+    contentPlanDraft.renderPlan.compilerSnapshot?.frozenRender &&
     contentPlanDraft.renderPlan.compiledVisualSpec,
   );
   const statusLabels: Record<PromptVideoJob["status"], string> = {
@@ -2563,6 +2570,7 @@ function SongTaskPanel({
     !routePlanApprovalMissing &&
     task.renderPlan?.status === "approved" &&
     (task.renderPlan.compilerStatus !== "ready" ||
+      !task.renderPlan.compilerSnapshot?.frozenRender ||
       task.renderPlan.compilerSnapshot?.durationSeconds !== durationSeconds),
   );
   const routePlanRenderPending = Boolean(
@@ -2570,6 +2578,7 @@ function SongTaskPanel({
     task.visualContentDrafts &&
     task.renderPlan?.status === "approved" &&
     task.renderPlan.compilerStatus === "ready" &&
+    task.renderPlan.compilerSnapshot?.frozenRender &&
     task.renderPlan.compilerSnapshot?.durationSeconds === durationSeconds,
   );
   const taskHasResults = task.renderJobs.some(
@@ -4192,7 +4201,10 @@ function SongTaskPanel({
                 <strong>
                   H.264 MP4 · 1920 × 1080 · 30 fps · {durationSeconds} 秒
                 </strong>
-                <span>按当前任务的已确认编译快照创建独立作业。</span>
+                <span>
+                  循环周期 {task.renderPlan.compiledVisualSpec.loop.loop_frames}{" "}
+                  帧，使用已审阅的音频映射与素材接缝。
+                </span>
               </div>
               <div className="modal-footer">
                 <button

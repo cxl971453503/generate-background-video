@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { AudioMap, EmotionProfile, VisualSpec } from "./visual-spec";
 import type { SongVisualContentDrafts } from "./content-planning";
 import type { RenderPlan } from "./visual-content-plan";
+import type { FrozenRender } from "./loop-timing";
 
 export type Confidence = "high" | "medium" | "low" | "unknown";
 export type FieldSource = "user" | "score-image" | "model" | "unknown";
@@ -255,6 +256,7 @@ export interface RenderJob {
   /** VCP-07 作业关联的已编译路线快照；渲染时必须再次核对仍是当前版本。 */
   sourceRenderPlanId?: string;
   sourceCompilerFingerprint?: string;
+  frozenRender?: FrozenRender;
   /** 媒体元素素材键到用户确认资源库 ID 的冻结映射。 */
   assetResourceIds?: Record<string, string>;
   fallbackUsed?: boolean;
@@ -296,6 +298,7 @@ export interface PromptVideoJob {
   useConfiguredModel?: boolean;
   sourceRenderPlanId?: string;
   sourceCompilerFingerprint?: string;
+  frozenRender?: FrozenRender;
   assetResourceIds?: Record<string, string>;
   status: PromptVideoJobStatus;
   progress: number;

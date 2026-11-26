@@ -1,7 +1,7 @@
 import { Composition } from "remotion";
 import { LoopBackground } from "./compositions/LoopBackground";
 import { createDefaultVisualSpec } from "../shared/visual-spec";
-import type { VisualSpec } from "../shared/visual-spec";
+import type { LoopBackgroundProps } from "./lib/types";
 import type { ComponentType } from "react";
 
 const defaultSpec = createDefaultVisualSpec();
@@ -20,10 +20,11 @@ export function Root() {
       height={defaultSpec.resolution.height}
       defaultProps={{ spec: defaultSpec }}
       calculateMetadata={({ props }) => {
-        const spec = (props as unknown as { spec: VisualSpec }).spec;
+        const { spec, timing } = props as unknown as LoopBackgroundProps;
         return {
-          durationInFrames: Math.round(spec.duration_seconds * spec.fps),
-          fps: spec.fps,
+          durationInFrames:
+            timing?.totalFrames ?? Math.round(spec.duration_seconds * spec.fps),
+          fps: timing?.fps ?? spec.fps,
           width: spec.resolution.width,
           height: spec.resolution.height,
         };

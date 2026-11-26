@@ -132,7 +132,9 @@ export function RenderPlanReviewEditor({
   const compiledCurrent =
     working.status === "approved" &&
     working.compilerStatus === "ready" &&
-    Boolean(working.compiledVisualSpec && working.compilerSnapshot) &&
+    Boolean(
+      working.compiledVisualSpec && working.compilerSnapshot?.frozenRender,
+    ) &&
     compilationDurationMatches &&
     assetIssues.length === 0;
   const editingLocked = disabled || saving || compilationBusy;
@@ -566,7 +568,7 @@ export function RenderPlanReviewEditor({
               <strong>
                 {compiledCurrent
                   ? "VisualSpec 已通过本地校验"
-                  : `已有规格使用 ${working.compilerSnapshot?.durationSeconds ?? "旧"} 秒时长，需要重新编译`}
+                  : "当前时长或循环时间契约需要重新编译"}
               </strong>
               <span>
                 {working.compiledVisualSpec.elements.length} 个图层 ·{" "}
@@ -577,6 +579,26 @@ export function RenderPlanReviewEditor({
                   )
                   .join("；")}
               </span>
+              {working.compilerSnapshot?.frozenRender &&
+                (() => {
+                  const { loopFrames, fps, audio } =
+                    working.compilerSnapshot.frozenRender.timing;
+                  const audioLabel = {
+                    source_sync: "源时间同步",
+                    song_overview: "全曲概览",
+                    score_reference: "乐谱参考拍点",
+                    synthetic: "合成拍点",
+                  }[audio.mode];
+                  return (
+                    <span>
+                      循环 {loopFrames} 帧（{(loopFrames / fps).toFixed(2)} 秒）
+                      · {audioLabel}
+                      {(audio.mode === "source_sync" ||
+                        audio.mode === "song_overview") &&
+                        ` · 源音频 ${audio.startSeconds.toFixed(2)}–${(audio.startSeconds + audio.sourceSeconds).toFixed(2)} 秒 · ${audio.rate.toFixed(2)}× · 接缝两侧各平滑 ${audio.seamFrames} 帧`}
+                    </span>
+                  );
+                })()}
               <small>
                 {working.compilerSnapshot?.compilerModel} · 编译于{" "}
                 {working.compilerSnapshot
@@ -587,7 +609,16 @@ export function RenderPlanReviewEditor({
               </small>
               <details>
                 <summary>查看已编译 VisualSpec</summary>
-                <pre>{JSON.stringify(working.compiledVisualSpec, null, 2)}</pre>
+                <pre>
+                  {JSON.stringify(
+                    {
+                      visualSpec: working.compiledVisualSpec,
+                      frozenRender: working.compilerSnapshot?.frozenRender,
+                    },
+                    null,
+                    2,
+                  )}
+                </pre>
               </details>
               {compiledCurrent && onStartRender && (
                 <button

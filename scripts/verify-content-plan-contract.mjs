@@ -5,7 +5,7 @@ const server = await createServer({
   configFile: false,
   appType: "custom",
   logLevel: "error",
-  server: { middlewareMode: true },
+  server: { middlewareMode: true, hmr: false },
 });
 
 try {
@@ -1561,6 +1561,88 @@ try {
   assert.doesNotMatch(
     freePromptDirectorPrompt,
     /audiomap|emotion_profile|song_profile/,
+  );
+
+  const { createDefaultVisualSpec, normalizeVisualSpec } =
+    await server.ssrLoadModule("/src/shared/visual-spec.ts");
+  const {
+    resolveAudioTiming,
+    makeAudioClock,
+    getAudioFrame,
+    resolveVideoTiming,
+    getVideoPlayback,
+  } = await server.ssrLoadModule("/src/shared/loop-timing.ts");
+  const { freezeRender, validateFrozenRender, fingerprintJson } =
+    await server.ssrLoadModule("/src/main/frozen-render.ts");
+  const spec = createDefaultVisualSpec(20, 30);
+  const music = {
+    source: "audio",
+    duration_seconds: 180,
+    bpm: 120,
+    beats: [40.45, 41, 41.67, 59.5, 60],
+    onsets: [39.99, 41, 60],
+    energy_curve: [],
+    sections: [{ id: "section", start_seconds: 40 }],
+    summary_for_llm: { recommended_loop_seconds: 10 },
+  };
+  const sync = resolveAudioTiming(spec, music, ["section"]);
+  assert.equal(sync.mode, "source_sync");
+  assert.equal(sync.rate, 1);
+  assert.equal(sync.startSeconds, 40);
+  const clock = makeAudioClock(sync, 30, 600, music);
+  assert.deepEqual(clock.onsets, [1]);
+  assert.equal(getAudioFrame(clock, 30, 30, 600).sourceSeconds, 41);
+  assert.equal(getAudioFrame(clock, 30, 30, 600).beatPhase, 0);
+  assert.equal(getAudioFrame(clock, 30, 30, 600).onsetPulse, 1);
+  assert.equal(getAudioFrame(clock, 0, 30, 600).seamBlend, 0);
+  assert.equal(getAudioFrame(clock, 600, 30, 600).seamBlend, 0);
+  const overviewMap = { ...music, duration_seconds: 10, beats: [1, 1.5] };
+  const overview = resolveAudioTiming(spec, overviewMap);
+  assert.equal(overview.mode, "song_overview");
+  assert.equal(overview.rate, 0.5);
+  assert.equal(
+    getAudioFrame(makeAudioClock(overview, 30, 600, overviewMap), 30, 30, 600)
+      .sourceSeconds,
+    0.5,
+  );
+
+  const approved = freezeRender(spec, {
+    version: 1,
+    fps: 30,
+    totalFrames: 600,
+    loopFrames: 600,
+    audio: sync,
+    audioMapFingerprint: fingerprintJson(music),
+    audioFileFingerprint: "f".repeat(64),
+    assets: {},
+  });
+  assert.equal(
+    validateFrozenRender(approved, spec, music).timing.loopFrames,
+    600,
+  );
+  const rewritten = normalizeVisualSpec(spec, music).spec;
+  assert.equal(rewritten.loop.loop_frames, 300);
+  assert.throws(
+    () => validateFrozenRender(approved, rewritten, music),
+    /编译快照/,
+  );
+  assert.throws(
+    () => validateFrozenRender(approved, spec, overviewMap),
+    /编译快照/,
+  );
+  assert.throws(() => validateFrozenRender(undefined, spec, music), /重新编译/);
+
+  const video = resolveVideoTiming(600, 30, 2.13);
+  const playback = getVideoPlayback(video);
+  assert.equal(600 % video.periodFrames, 0);
+  assert.ok(video.periodFrames < 600 && playback.overlapOutputFrames > 1);
+  assert.equal(
+    playback.mainSourceFrames + video.overlapSourceFrames,
+    video.sourceFrames,
+  );
+  assert.ok(
+    Math.abs(playback.rate * video.periodFrames - playback.mainSourceFrames) <
+      1e-8,
   );
 } finally {
   await server.close();

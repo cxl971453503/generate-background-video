@@ -221,7 +221,11 @@ function launchPoint(
 }
 
 /** Dense full-frame paint field plus fast thrown paint, impact expansion and gravity-driven droplets. */
-export function PaintSplashLayer({ element, spec, audioBpm }: PrimitiveProps) {
+export function PaintSplashLayer({
+  element,
+  spec,
+  audioClock,
+}: PrimitiveProps) {
   const { width, height } = spec.resolution;
   const params = element.params;
   const colors = Array.isArray(params.colors)
@@ -249,11 +253,6 @@ export function PaintSplashLayer({ element, spec, audioBpm }: PrimitiveProps) {
   const velocity = clamp(Number(params.velocity ?? 0.78), 0.1, 1);
   const spread = clamp(Number(params.spread ?? 0.82), 0.1, 1);
   const texture = clamp(Number(params.texture ?? 0.8));
-  const bpm =
-    Number.isFinite(audioBpm) && audioBpm && audioBpm >= 30 && audioBpm <= 240
-      ? audioBpm
-      : 120;
-
   const { canvasPaint, splashes } = useMemo(() => {
     const random = createSeededRandom(`${spec.composition_id}-paint-impact`);
     const canvasPaint = makeCanvasPaint(
@@ -277,12 +276,11 @@ export function PaintSplashLayer({ element, spec, audioBpm }: PrimitiveProps) {
         targetCells[index]!,
       ];
     }
-    const loopSeconds = spec.loop.loop_frames / spec.fps;
-    const beatsPerLoop = Math.max(1, Math.round((loopSeconds * bpm) / 60));
-    const impactsPerBeat = strokeCount / beatsPerLoop;
+    const { beats, period: loopSeconds } = audioClock;
+    const impactsPerBeat = strokeCount / beats.length;
     const subdivisionsPerBeat =
       impactsPerBeat >= 1.5 ? Math.min(4, Math.ceil(impactsPerBeat)) : 1;
-    const beatSlots = beatsPerLoop * subdivisionsPerBeat;
+    const beatSlots = beats.length * subdivisionsPerBeat;
     const paintSplashes = Array.from({ length: strokeCount }, (_, index) => {
       const cell = targetCells[index]!;
       const row = Math.floor(cell / cellColumns);
@@ -301,10 +299,14 @@ export function PaintSplashLayer({ element, spec, audioBpm }: PrimitiveProps) {
       const launchSpeed = 5000 + velocity * 5000 + random() * 1000;
       const flightSeconds = travelDistance / launchSpeed;
       const gravity = 700 + random() * 600;
-      const beatSlot = Math.round((index * beatSlots) / strokeCount);
-      const beatOffset = (random() - 0.5) * 0.07;
+      const beatSlot = Math.floor((index * beatSlots) / strokeCount);
+      const beatIndex = Math.floor(beatSlot / subdivisionsPerBeat);
+      const beat = beats[beatIndex]!;
+      const nextBeat = beats[beatIndex + 1] ?? beats[0]! + loopSeconds;
+      const subdivision =
+        (beatSlot % subdivisionsPerBeat) / subdivisionsPerBeat;
       const impactPhase = wrap(
-        (beatSlot / subdivisionsPerBeat + beatOffset) / beatsPerLoop,
+        (beat + (nextBeat - beat) * subdivision) / loopSeconds,
       );
       let backgroundColor = colors[7] ?? colors[0] ?? "#6858F4";
       for (
@@ -359,7 +361,7 @@ export function PaintSplashLayer({ element, spec, audioBpm }: PrimitiveProps) {
     });
     return { canvasPaint, splashes: paintSplashes };
   }, [
-    bpm,
+    audioClock,
     colors.join(","),
     dropsPerStroke,
     height,

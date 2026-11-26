@@ -9,6 +9,7 @@ import {
   visualSpecSchema,
 } from "./visual-spec";
 import type { AudioMap, VisualSpec } from "./visual-spec";
+import { frozenRenderSchema } from "./loop-timing";
 
 /** 内容规划数据契约独立于工作区存储进行版本管理。 */
 export const VISUAL_CONTENT_PLAN_VERSION = 1 as const;
@@ -821,6 +822,7 @@ export const visualSpecCompilerSnapshotSchema = z
     compilerEndpoint: z.string().url().max(500),
     compilerModel: z.string().trim().min(1).max(180),
     compiledAt: timestampSchema,
+    frozenRender: frozenRenderSchema.optional(),
   })
   .strict();
 

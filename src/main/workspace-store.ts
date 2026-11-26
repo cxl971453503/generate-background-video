@@ -63,11 +63,100 @@ import type {
   VisualContentPlan,
   VisualSpecCompilerSnapshot,
 } from "../shared/visual-content-plan";
+import { resolveAudioTiming, resolveVideoTiming } from "../shared/loop-timing";
+import type { RenderTiming } from "../shared/loop-timing";
+import {
+  fingerprintFile,
+  fingerprintJson,
+  freezeRender,
+  validateFrozenRender,
+} from "./frozen-render";
 
 /** 返回当前用户的工作区数据目录。 */
 const dataDirectory = () => join(app.getPath("userData"), "workspace");
 /** 返回工作区 JSON 文件的完整路径。 */
 const statePath = () => join(dataDirectory(), "workspace.json");
+
+async function fingerprintSongAudio(task?: SongTask) {
+  if (task?.audiomap?.source !== "audio") return undefined;
+  const root = resolve(dataDirectory());
+  const path = task.audioAsset && resolve(root, task.audioAsset.relativePath);
+  if (!path?.startsWith(root + sep))
+    throw new Error("已分析的音频文件不存在，请重新导入并分析");
+  return fingerprintFile(path);
+}
+
+export async function freezeCompiledVisualSpec(
+  spec: VisualSpec,
+  contentPlan: VisualContentPlan,
+  renderPlan: RenderPlan,
+  compilationMap?: AudioMap,
+  taskId?: string,
+) {
+  const state = await loadWorkspace();
+  const task = taskId
+    ? state.tasks.find((item) => item.id === taskId)
+    : undefined;
+  const map = task?.audiomap;
+  const audioMapFingerprint = map ? fingerprintJson(map) : undefined;
+  if (
+    (compilationMap ? fingerprintJson(compilationMap) : undefined) !==
+    audioMapFingerprint
+  )
+    throw new Error("音乐分析在编译期间发生变化，请重新编译");
+  const assets: RenderTiming["assets"] = Object.fromEntries(
+    await Promise.all(
+      renderPlan.assetPreparations
+        .filter(({ status }) => status === "ready")
+        .map(async (preparation) => {
+          const resource = state.resources.find(
+            ({ id, kind }) =>
+              id === preparation.resourceId && kind === preparation.kind,
+          );
+          if (!resource)
+            throw new Error(`已确认素材「${preparation.assetKey}」不存在`);
+          const path = resolveResourcePath(resource);
+          const fingerprint = await fingerprintFile(path);
+          const entry = { resourceId: resource.id, fingerprint };
+          if (resource.kind === "image")
+            return [preparation.assetKey, { ...entry, kind: "image" as const }];
+          const metadata = await getVideoMetadata(path, { logLevel: "error" });
+          if (
+            !metadata.durationInSeconds ||
+            !Number.isFinite(metadata.durationInSeconds) ||
+            metadata.durationInSeconds < 0.5
+          )
+            throw new Error(`无法确定已确认视频「${resource.name}」的有效时长`);
+          return [
+            preparation.assetKey,
+            {
+              ...entry,
+              kind: "video" as const,
+              timing: resolveVideoTiming(
+                spec.loop.loop_frames,
+                spec.fps,
+                metadata.durationInSeconds,
+              ),
+            },
+          ];
+        }),
+    ),
+  );
+  const sectionIds = contentPlan.elements
+    .filter(({ enabled }) => enabled)
+    .flatMap((element) => element.motionPlan?.audioResponse?.sectionIds ?? []);
+  const snapshot = freezeRender(spec, {
+    version: 1,
+    fps: spec.fps,
+    totalFrames: Math.round(spec.duration_seconds * spec.fps),
+    loopFrames: spec.loop.loop_frames,
+    audio: resolveAudioTiming(spec, map, sectionIds),
+    audioMapFingerprint,
+    audioFileFingerprint: await fingerprintSongAudio(task),
+    assets,
+  });
+  return validateFrozenRender(snapshot, spec, map);
+}
 let mutationTail = Promise.resolve();
 
 /** 串行执行工作区写操作，避免并发读写覆盖同一份 JSON 数据。 */
@@ -643,6 +732,7 @@ async function loadWorkspaceOnce(): Promise<WorkspaceState> {
             !selected ||
             !songSourceCurrent ||
             !restored.renderPlan.compilerSnapshot ||
+            !restored.renderPlan.compilerSnapshot.frozenRender ||
             restored.renderPlan.compilerSnapshot.inputFingerprint !==
               expected ||
             specIssues.length ||
@@ -1286,6 +1376,7 @@ async function saveSongVisualSpecCompilationUnsafe(
   );
   if (specIssues.length)
     throw new Error(`VisualSpec 未通过审批路线校验：${specIssues.join("；")}`);
+  validateFrozenRender(snapshot.frozenRender, visualSpec, task.audiomap);
   for (const preparation of renderPlan.assetPreparations.filter(
     (item) => item.status === "ready",
   )) {
@@ -2141,6 +2232,12 @@ async function createApprovedPromptPlanJobUnsafe(
     assetResourceIds[preparation.assetKey] = resource.id;
   }
   const visualSpec = visualSpecSchema.parse(renderPlan.compiledVisualSpec);
+  const frozenRender = validateFrozenRender(
+    renderPlan.compilerSnapshot.frozenRender,
+    visualSpec,
+    undefined,
+    assetResourceIds,
+  );
   const job: PromptVideoJob = {
     id: randomUUID(),
     prompt: cleanPrompt,
@@ -2150,6 +2247,7 @@ async function createApprovedPromptPlanJobUnsafe(
     useConfiguredModel: false,
     sourceRenderPlanId: renderPlan.id,
     sourceCompilerFingerprint: renderPlan.compilerSnapshot.inputFingerprint,
+    frozenRender,
     assetResourceIds,
     status: "queued",
     progress: 0,
@@ -2298,7 +2396,10 @@ export async function getRenderContext(taskId: string, jobId: string) {
       renderPlan.status !== "approved" ||
       renderPlan.compilerStatus !== "ready" ||
       renderPlan.compilerSnapshot?.inputFingerprint !==
-        job.sourceCompilerFingerprint
+        job.sourceCompilerFingerprint ||
+      !job.frozenRender ||
+      renderPlan.compilerSnapshot?.frozenRender?.compiledFingerprint !==
+        job.frozenRender.compiledFingerprint
     )
       throw new Error("渲染作业所依赖的内容或路线已变化，请重新编译");
     const fingerprint = createHash("sha256")
@@ -2326,6 +2427,14 @@ export async function getRenderContext(taskId: string, jobId: string) {
           .digest("hex")
     )
       throw new Error("歌曲资料或音频骨架已变化，不能继续渲染");
+    const { timing } = validateFrozenRender(
+      job.frozenRender,
+      job.visualSpec,
+      job.audiomap,
+      job.assetResourceIds,
+    );
+    if (timing.audioFileFingerprint !== (await fingerprintSongAudio(task)))
+      throw new Error("源音频与已确认的编译快照不一致，请重新分析和编译");
     for (const preparation of renderPlan.assetPreparations.filter(
       (asset) => asset.status === "ready",
     )) {
@@ -2656,6 +2765,17 @@ async function createVisualPlanRenderJobUnsafe(
         .slice(0, 300) || "所有静态层保持稳定边界",
     rationale: contentPlan.emotionRationale.slice(0, 400),
   };
+  const frozenRender = validateFrozenRender(
+    renderPlan.compilerSnapshot.frozenRender,
+    visualSpec,
+    task.audiomap,
+    assetResourceIds,
+  );
+  if (
+    frozenRender.timing.audioFileFingerprint !==
+    (await fingerprintSongAudio(task))
+  )
+    throw new Error("源音频与已确认的编译快照不一致，请重新分析和编译");
   const job: RenderJob = {
     id: randomUUID(),
     songTaskId: task.id,
@@ -2675,6 +2795,7 @@ async function createVisualPlanRenderJobUnsafe(
     allowRemoteImageGeneration: false,
     sourceRenderPlanId: renderPlan.id,
     sourceCompilerFingerprint: renderPlan.compilerSnapshot.inputFingerprint,
+    frozenRender,
     assetResourceIds,
     durationSeconds,
     status: "planning",

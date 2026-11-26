@@ -1,4 +1,10 @@
 import { AbsoluteFill } from "remotion";
+import { useMemo } from "react";
+import {
+  makeAudioClock,
+  resolveAudioTiming,
+  resolveVideoTiming,
+} from "../../shared/loop-timing";
 import { GradientBackground } from "../primitives/GradientBackground";
 import { ParticleField } from "../primitives/ParticleField";
 import { GeometryLayer } from "../primitives/GeometryLayer";
@@ -33,8 +39,20 @@ export function LoopBackground({
   audiomapSummary,
   assetSources,
   assetDurations,
+  timing,
 }: LoopBackgroundProps) {
   const { width, height } = spec.resolution;
+  const audioClock = useMemo(
+    () =>
+      makeAudioClock(
+        timing?.audio ??
+          resolveAudioTiming(spec, audiomap, [], audiomapSummary?.bpm),
+        spec.fps,
+        spec.loop.loop_frames,
+        audiomap,
+      ),
+    [spec, audiomap, audiomapSummary?.bpm, timing],
+  );
   const hasPaintSplash = spec.elements.some(
     (element) => element.type === "paint_splash",
   );
@@ -57,13 +75,21 @@ export function LoopBackground({
           return null;
         if (element.type === "image_asset" || element.type === "video_asset") {
           const assetKey = String(element.params.asset_key ?? "");
+          const asset = timing?.assets[assetKey];
+          const duration = assetDurations?.[assetKey];
+          const videoTiming =
+            asset?.kind === "video"
+              ? asset.timing
+              : !timing && duration
+                ? resolveVideoTiming(spec.loop.loop_frames, spec.fps, duration)
+                : undefined;
           return (
             <MediaAssetLayer
               key={`${element.type}-${index}`}
               element={element}
               spec={spec}
               src={assetSources?.[assetKey]}
-              durationSeconds={assetDurations?.[assetKey]}
+              videoTiming={videoTiming}
             />
           );
         }
@@ -73,12 +99,7 @@ export function LoopBackground({
             key={`${element.type}-${index}`}
             element={element}
             spec={spec}
-            audioBpm={
-              element.type === "paint_splash"
-                ? (audiomap?.bpm ?? audiomapSummary?.bpm)
-                : undefined
-            }
-            audioMap={audiomap}
+            audioClock={audioClock}
           />
         );
       })}
