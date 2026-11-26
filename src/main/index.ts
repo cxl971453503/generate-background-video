@@ -14,7 +14,6 @@ import {
   deleteSongTask,
   importAudioFile,
   importScoreImages,
-  loadAudioData,
   removeScoreAsset,
   replaceScoreAsset,
   loadScoreImage,
@@ -28,7 +27,7 @@ import {
   removeAudioAsset,
   setSongTaskStatus,
 } from "./workspace-store";
-import { getResourceUrl } from "./asset-server";
+import { getAudioUrl, getResourceUrl } from "./asset-server";
 import {
   getVisionProviderSettings,
   createPromptVisualContentDrafts,
@@ -250,10 +249,14 @@ app.whenReady().then(async () => {
       return result;
     },
   );
-  handleRendererRequest("audio:read", async (taskId: unknown) => {
-    if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
-    return loadAudioData(taskId);
-  });
+  handleRendererRequest(
+    "audio:url",
+    async (taskId: unknown, audioAssetId: unknown) => {
+      if (typeof taskId !== "string" || typeof audioAssetId !== "string")
+        throw new Error("音频资源参数无效");
+      return getAudioUrl(taskId, audioAssetId);
+    },
+  );
   handleRendererRequest("audio:remove", async (taskId: unknown) => {
     if (typeof taskId !== "string") throw new Error("歌曲任务 ID 无效");
     return publishWorkspace(await removeAudioAsset(taskId));

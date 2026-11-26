@@ -60,11 +60,9 @@ const api = {
       taskId,
       webUtils.getPathForFile(file),
     ),
-  /** 读取工作区内音频，用于本地分析。 */
-  readAudioData: (
-    taskId: string,
-  ): Promise<{ mimeType: string; base64: string }> =>
-    ipcRenderer.invoke("audio:read", taskId),
+  /** 获取工作区内音频的受控本地访问地址，用于 Worker 分析。 */
+  getAudioUrl: (taskId: string, audioAssetId: string): Promise<string> =>
+    ipcRenderer.invoke("audio:url", taskId, audioAssetId),
   /** 删除任务内音频并刷新工作区。 */
   removeAudioFile: (taskId: string): Promise<WorkspaceState> =>
     ipcRenderer.invoke("audio:remove", taskId),

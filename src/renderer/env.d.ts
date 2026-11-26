@@ -45,9 +45,7 @@ declare global {
         taskId: string,
         file: File,
       ) => Promise<AudioImportResult>;
-      readAudioData: (
-        taskId: string,
-      ) => Promise<{ mimeType: string; base64: string }>;
+      getAudioUrl: (taskId: string, audioAssetId: string) => Promise<string>;
       removeAudioFile: (taskId: string) => Promise<WorkspaceState>;
       saveAudioMap: (
         taskId: string,

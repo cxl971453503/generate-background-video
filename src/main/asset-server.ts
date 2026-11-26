@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import type { Server } from "node:http";
-import { getResourceFilePath } from "./workspace-store";
+import { getAudioFilePath, getResourceFilePath } from "./workspace-store";
 
 let server: Server | null = null;
 let serverAddress = "";
@@ -16,11 +16,15 @@ async function ensureServer(): Promise<string> {
   server = createServer(async (request, response) => {
     const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
     const parts = url?.pathname.split("/").filter(Boolean) ?? [];
+    const isAsset = parts.length === 3 && parts[1] === "asset";
+    const isAudio = parts.length === 4 && parts[1] === "audio";
     if (
-      parts.length !== 3 ||
       parts[0] !== accessToken ||
-      parts[1] !== "asset" ||
-      !/^[0-9a-f-]{36}$/i.test(parts[2]!)
+      (!isAsset && !isAudio) ||
+      (isAsset && !/^[0-9a-f-]{36}$/i.test(parts[2]!)) ||
+      (isAudio &&
+        (!/^[0-9a-f-]{36}$/i.test(parts[2]!) ||
+          !/^[0-9a-f-]{36}$/i.test(parts[3]!)))
     ) {
       response.writeHead(404).end();
       return;
@@ -31,7 +35,9 @@ async function ensureServer(): Promise<string> {
     }
     let handle: FileHandle | undefined;
     try {
-      const resource = await getResourceFilePath(parts[2]!);
+      const resource = isAsset
+        ? await getResourceFilePath(parts[2]!)
+        : await getAudioFilePath(parts[2]!, parts[3]!);
       if (response.destroyed) return;
       handle = await open(resource.path, "r");
       const file = await handle.stat();
@@ -111,4 +117,13 @@ async function ensureServer(): Promise<string> {
 export async function getResourceUrl(resourceId: string): Promise<string> {
   const baseUrl = await ensureServer();
   return `${baseUrl}/asset/${resourceId}`;
+}
+
+/** 返回歌曲音频的短期本地访问地址，不暴露磁盘路径。 */
+export async function getAudioUrl(
+  taskId: string,
+  audioAssetId: string,
+): Promise<string> {
+  const baseUrl = await ensureServer();
+  return `${baseUrl}/audio/${taskId}/${audioAssetId}`;
 }

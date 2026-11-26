@@ -1,5 +1,13 @@
 import { app, nativeImage } from "electron";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { getVideoMetadata } from "@remotion/renderer";
@@ -1019,21 +1027,28 @@ export async function loadScoreImage(
   return { mimeType: asset.mimeType, base64: bytes.toString("base64") };
 }
 
-/** 读取歌曲任务内的音频并返回给本地解码器使用。 */
-export async function loadAudioData(
+/** 返回歌曲任务内音频的校验后路径，仅供主进程本地资源服务使用。 */
+export async function getAudioFilePath(
   taskId: string,
-): Promise<{ mimeType: string; base64: string }> {
+  audioAssetId: string,
+): Promise<{ path: string; mimeType: string }> {
   const state = await loadWorkspace();
   const asset = state.tasks.find((item) => item.id === taskId)?.audioAsset;
-  if (!asset) throw new Error("找不到这首歌的音频文件");
+  if (!asset || asset.id !== audioAssetId)
+    throw new Error("找不到这首歌的音频文件");
   const root = resolve(dataDirectory());
   const audioPath = resolve(root, asset.relativePath);
   if (!audioPath.startsWith(root + sep)) throw new Error("音频文件路径无效");
-  const bytes = await readFile(audioPath);
+  const fileStats = await stat(audioPath);
+  if (!fileStats.isFile() || fileStats.size !== asset.size)
+    throw new Error("音频文件校验失败");
+  const header = await open(audioPath, "r");
+  const bytes = Buffer.alloc(Math.min(fileStats.size, 4096));
+  await header.read(bytes, 0, bytes.length, 0).finally(() => header.close());
   const detected = detectAudioMime(bytes, audioPath);
   if (!detected || detected.mimeType !== asset.mimeType)
     throw new Error("音频文件校验失败");
-  return { mimeType: asset.mimeType, base64: bytes.toString("base64") };
+  return { path: audioPath, mimeType: asset.mimeType };
 }
 
 /** 保存本机提取的音乐骨架，并使依赖旧骨架的视觉方案过期。 */

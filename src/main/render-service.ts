@@ -35,6 +35,7 @@ import {
   resolveVideoTiming,
 } from "../shared/loop-timing";
 import type { LoopBackgroundProps } from "../video/lib/types";
+import { renderScheduler } from "./render-scheduler";
 
 type Queue = { jobIds: string[]; running: boolean };
 const queues = new Map<string, Queue>();
@@ -714,7 +715,7 @@ async function processQueue(taskId: string, queue: Queue) {
       const jobId = queue.jobIds.shift()!;
       activeJobs.add(jobId);
       try {
-        await renderJob(taskId, jobId);
+        await renderScheduler.run(jobId, () => renderJob(taskId, jobId));
       } catch (error) {
         const status: RenderJob["status"] = cancelledJobs.has(jobId)
           ? "cancelled"
@@ -843,7 +844,7 @@ async function processPromptQueue() {
       const jobId = promptQueue.jobIds.shift()!;
       activeJobs.add(jobId);
       try {
-        await renderPromptVideoJob(jobId);
+        await renderScheduler.run(jobId, () => renderPromptVideoJob(jobId));
       } catch (error) {
         const status: PromptVideoJob["status"] = cancelledJobs.has(jobId)
           ? "cancelled"

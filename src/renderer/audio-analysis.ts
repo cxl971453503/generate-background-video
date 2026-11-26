@@ -239,37 +239,45 @@ export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
   };
 }
 
-/** 从工作台加载的本地 data URL 解码音频并生成音乐骨架。 */
-export async function analyzeAudioDataUrl(dataUrl: string): Promise<AudioMap> {
-  const duration = await readAudioDuration(dataUrl);
-  if (!Number.isFinite(duration) || duration <= 0 || duration > 600)
-    throw new Error("当前版本仅支持分析 10 分钟以内的音频");
-  const response = await fetch(dataUrl);
+/** 在 Worker 内通过受控 URL 分析音频，避免把音频编码为 IPC Base64。 */
+export async function analyzeAudioUrl(url: string): Promise<AudioMap> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("音频资源读取失败");
   const bytes = await response.arrayBuffer();
   const context = new AudioContext();
   try {
     const buffer = await context.decodeAudioData(bytes);
+    if (
+      !Number.isFinite(buffer.duration) ||
+      buffer.duration <= 0 ||
+      buffer.duration > 600
+    )
+      throw new Error("当前版本仅支持分析 10 分钟以内的音频");
     return analyzeAudioBuffer(buffer);
   } finally {
     await context.close();
   }
 }
 
-/** 在完整解码前读取媒体时长，避免超长音频占用过多内存。 */
-async function readAudioDuration(dataUrl: string): Promise<number> {
+let analysisWorker: Worker | null = null;
+let analysisRequestId = 0;
+
+/** 将解码和分析放入专用 Worker，主渲染线程只接收小型 AudioMap。 */
+export function analyzeAudioInWorker(url: string): Promise<AudioMap> {
+  analysisWorker ??= new Worker(
+    new URL("./audio-analysis.worker.ts", import.meta.url),
+    { type: "module" },
+  );
+  const worker = analysisWorker;
+  const id = ++analysisRequestId;
   return new Promise((resolve, reject) => {
-    const audio = new Audio();
-    audio.preload = "metadata";
-    audio.onloadedmetadata = () => {
-      const duration = audio.duration;
-      audio.removeAttribute("src");
-      audio.load();
-      resolve(duration);
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.id !== id) return;
+      worker.removeEventListener("message", onMessage);
+      if (event.data.error) reject(new Error(event.data.error));
+      else resolve(event.data.audioMap as AudioMap);
     };
-    audio.onerror = () => {
-      audio.removeAttribute("src");
-      reject(new Error("浏览器无法读取此音频格式"));
-    };
-    audio.src = dataUrl;
+    worker.addEventListener("message", onMessage);
+    worker.postMessage({ id, url });
   });
 }

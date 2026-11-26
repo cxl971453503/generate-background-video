@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { analyzeAudioDataUrl } from "./audio-analysis";
+import { analyzeAudioInWorker } from "./audio-analysis";
 import {
   AudioLines,
   ArrowDown,
@@ -1763,10 +1763,12 @@ export function App() {
           rejected.push(`${audioFiles[0]!.name}：${imported.rejected}`);
         else if (!imported.cancelled) {
           try {
-            const audio = await window.songApp.readAudioData(taskId);
-            const audiomap = await analyzeAudioDataUrl(
-              `data:${audio.mimeType};base64,${audio.base64}`,
+            const audioUrl = await window.songApp.getAudioUrl(
+              taskId,
+              imported.state.tasks.find((item) => item.id === taskId)
+                ?.audioAsset?.id ?? "",
             );
+            const audiomap = await analyzeAudioInWorker(audioUrl);
             setWorkspace(await window.songApp.saveAudioMap(taskId, audiomap));
           } catch (error) {
             rejected.push(
@@ -1797,9 +1799,12 @@ export function App() {
         setError(imported.rejected);
         return false;
       }
-      const audio = await window.songApp.readAudioData(taskId);
-      const dataUrl = `data:${audio.mimeType};base64,${audio.base64}`;
-      const audiomap = await analyzeAudioDataUrl(dataUrl);
+      const audioUrl = await window.songApp.getAudioUrl(
+        taskId,
+        imported.state.tasks.find((item) => item.id === taskId)?.audioAsset
+          ?.id ?? "",
+      );
+      const audiomap = await analyzeAudioInWorker(audioUrl);
       setWorkspace(await window.songApp.saveAudioMap(taskId, audiomap));
       return true;
     } catch (error) {
@@ -2734,10 +2739,11 @@ function SongTaskPanel({
     try {
       let audiomap = task.audiomap;
       if (task.audioAsset && (!audiomap || audiomap.source !== "audio")) {
-        const audio = await window.songApp.readAudioData(task.id);
-        audiomap = await analyzeAudioDataUrl(
-          `data:${audio.mimeType};base64,${audio.base64}`,
+        const audioUrl = await window.songApp.getAudioUrl(
+          task.id,
+          task.audioAsset.id,
         );
+        audiomap = await analyzeAudioInWorker(audioUrl);
         onState(await window.songApp.saveAudioMap(task.id, audiomap));
       }
       setStyleReview(await window.songApp.prepareStyleRecommendation(task.id));
