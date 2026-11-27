@@ -34,7 +34,7 @@ const videoTimingSchema = z
 
 export const renderTimingSchema = z
   .object({
-    version: z.union([z.literal(1), z.literal(2)]),
+    version: z.literal(2),
     fps: z.number().int().positive(),
     totalFrames: z.number().int().positive(),
     loopFrames: z.number().int().positive(),
@@ -63,11 +63,7 @@ export const renderTimingSchema = z
     ),
   })
   .strict()
-  .refine(({ version, audio }) =>
-    version === 1
-      ? audio.beatSource !== "none" && audio.bpm !== null
-      : audio.beatSource !== "bpm",
-  );
+  .refine(({ audio }) => audio.beatSource !== "bpm");
 
 export const frozenRenderSchema = z
   .object({
@@ -138,7 +134,6 @@ export function makeAudioClock(
   fps: number,
   loopFrames: number,
   map?: AudioMap,
-  legacy = false,
 ) {
   const period = loopFrames / fps;
   const end = timing.startSeconds + timing.sourceSeconds;
@@ -155,7 +150,7 @@ export function makeAudioClock(
     timing.beatSource === "map" ? toOutput(map?.beats ?? []) : [];
   if (
     !beats.length &&
-    (timing.beatSource === "bpm" || legacy) &&
+    timing.beatSource === "bpm" &&
     timing.bpm !== null
   ) {
     const beatInterval = 60 / timing.bpm;

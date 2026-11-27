@@ -1,7 +1,6 @@
 import { app } from "electron";
 import { bundle } from "@remotion/bundler";
 import {
-  getVideoMetadata,
   makeCancelSignal,
   openBrowser,
   renderMedia,
@@ -9,9 +8,16 @@ import {
   selectComposition,
 } from "@remotion/renderer";
 import { PNG } from "pngjs";
-import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import type { PromptVideoJob, RenderJob } from "../shared/domain";
+import { access, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type {
+  PromptVideoJob,
+  RenderJob,
+  RenderRecoveryIssue,
+  WorkspaceState,
+} from "../shared/domain";
 import {
   createApprovedPromptPlanJob,
   createPromptVideoJob,
@@ -19,8 +25,7 @@ import {
   createVisualPlanRenderJob,
   getRenderContext,
   loadWorkspace,
-  saveRenderedVideo,
-  saveRenderedVideoWithResource,
+  commitRenderedExport,
   updatePromptVideoJob,
   updateRenderJob,
 } from "./workspace-store";
@@ -36,6 +41,20 @@ import {
 } from "../shared/loop-timing";
 import type { LoopBackgroundProps } from "../video/lib/types";
 import { renderScheduler } from "./render-scheduler";
+import {
+  finishEncoding,
+  inspectExport,
+  prepareExport,
+  publishExport,
+  statIfPresent,
+  writeAtomicJson,
+  type ExportTarget,
+  type PublishedExport,
+} from "./render-export";
+import {
+  inspectUnmarkedVideo,
+  validateEncodedVideo,
+} from "./render-export-media";
 
 type Queue = { jobIds: string[]; running: boolean };
 const queues = new Map<string, Queue>();
@@ -43,6 +62,7 @@ const promptQueue: Queue = { jobIds: [], running: false };
 const cancelers = new Map<string, () => void>();
 const cancelledJobs = new Set<string>();
 const activeJobs = new Set<string>();
+const publishingJobs = new Set<string>();
 let publishWorkspace:
   ((state: Awaited<ReturnType<typeof loadWorkspace>>) => void) | null = null;
 let browserExecutablePromise: Promise<string | undefined> | null = null;
@@ -52,6 +72,49 @@ let templateBundlePromise: Promise<string> | null = null;
 /** 注册渲染进度发布回调，将主进程状态变化推送给当前窗口。 */
 export function setWorkspacePublisher(publish: typeof publishWorkspace) {
   publishWorkspace = publish;
+}
+
+const exportRoot = () => resolve(app.getPath("videos"), "Loop Studio");
+
+function resolveExportParent(relativeParent: string, target: ExportTarget) {
+  const root = exportRoot();
+  const path = resolve(root, relativeParent);
+  const segments = relative(root, path).split(sep);
+  if (
+    isAbsolute(relativeParent) ||
+    (target.taskId
+      ? segments.length !== 2 ||
+        segments[0] === ".." ||
+        segments[1] !== target.taskId
+      : segments.length !== 1 || segments[0] !== "Prompt Videos")
+  )
+    throw new Error(`导出目录无效：${relativeParent}`);
+  return path;
+}
+
+class ExportPendingError extends Error {}
+
+async function recordPublishedExport(result: PublishedExport) {
+  const state = await commitRenderedExport(result);
+  publishWorkspace?.(state);
+}
+
+async function finalizeEncoding(
+  target: ExportTarget,
+  parent: string,
+  checkCancelled: () => void,
+) {
+  try {
+    const encoded = await finishEncoding(parent, target, validateEncodedVideo);
+    const published = await publishExport(parent, encoded, () => {
+      checkCancelled();
+      publishingJobs.add(target.jobId);
+    });
+    await recordPublishedExport(published);
+  } catch (error) {
+    if (cancelledJobs.has(target.jobId)) throw error;
+    throw new ExportPendingError(formatError(error), { cause: error });
+  }
 }
 
 /** 只打包仓库内固定模板库入口，所有歌曲之间复用同一份代码。 */
@@ -301,18 +364,15 @@ async function renderJob(taskId: string, jobId: string) {
       .slice(0, 70) || "song";
   const safeStyleName =
     style.name.replace(/[^\p{L}\p{N}_-]+/gu, "_").slice(0, 40) || "style";
-  const outputDirectory = join(
-    app.getPath("videos"),
-    "Loop Studio",
-    safeSongName,
-    taskId,
-  );
-  const outputPath = join(
-    outputDirectory,
-    `${safeSongName}_${safeStyleName}_${jobId}.mp4`,
-  );
-  await mkdir(outputDirectory, { recursive: true });
-  await publishState(taskId, jobId, { status: "planning", progress: 0 });
+  const target = { taskId, jobId };
+  const exportParent = context.job.exportParent ?? join(safeSongName, taskId);
+  const parent = resolveExportParent(exportParent, target);
+  const videoName = `${safeSongName}_${safeStyleName}_${jobId}.mp4`;
+  await publishState(taskId, jobId, {
+    status: "planning",
+    progress: 0,
+    exportParent,
+  });
   await log(`作业开始：固定模板库渲染，时长 ${context.job.durationSeconds} 秒`);
   if (!context.job.visualSpec)
     throw new Error("渲染作业缺少视觉规格，请重新生成视觉方案");
@@ -396,6 +456,47 @@ async function renderJob(taskId: string, jobId: string) {
     );
     checkCancelled();
     await log("循环接缝检查通过，开始导出 H.264 视频");
+    const outputPath = await prepareExport(
+      parent,
+      {
+        ...target,
+        videoName,
+        resourceName: videoName,
+        tags: [safeSongName, safeStyleName],
+        media: {
+          ...spec.resolution,
+          fps: spec.fps,
+          durationSeconds: context.job.durationSeconds,
+        },
+      },
+      (finalPath) => {
+        const artifactRoot = finalPath.slice(0, -4);
+        const { job } = context;
+        return {
+          "visual_spec.json": spec,
+          "audiomap.json": job.audiomap,
+          "emotion_profile.json": job.emotionProfile,
+          "meta.json": {
+            jobId,
+            specPath: `${artifactRoot}.visual_spec.json`,
+            audiomapPath: job.audiomap ? `${artifactRoot}.audiomap.json` : null,
+            emotionProfilePath: job.emotionProfile
+              ? `${artifactRoot}.emotion_profile.json`
+              : null,
+            durationSeconds: job.durationSeconds,
+            fps: spec.fps,
+            loopFrames: spec.loop.loop_frames,
+            sourceRenderPlanId: job.sourceRenderPlanId ?? null,
+            sourceCompilerFingerprint: job.sourceCompilerFingerprint ?? null,
+            frozenRender: job.frozenRender ?? null,
+            renderStatus: "success",
+            fallbackUsed: Boolean(job.fallbackUsed || usedRenderFallback),
+            fallbackReason: job.fallbackReason ?? null,
+          },
+        };
+      },
+    );
+    checkCancelled();
     cancellation = makeCancelSignal();
     cancelers.set(jobId, cancellation.cancel);
     let lastPublished = 0;
@@ -410,7 +511,7 @@ async function renderJob(taskId: string, jobId: string) {
       x264Preset: "medium",
       concurrency: 2,
       browserExecutable,
-      overwrite: true,
+      overwrite: false,
       cancelSignal: cancellation.cancelSignal,
       timeoutInMilliseconds: remotionRenderTimeoutMs,
       onProgress: ({ progress }) => {
@@ -424,109 +525,17 @@ async function renderJob(taskId: string, jobId: string) {
                 progress: current,
               }),
             )
-            .then(() => undefined);
+            .then(() => undefined)
+            .catch((error) => console.error("保存渲染进度失败", jobId, error));
         }
       },
-    });
-    await pendingProgress;
+    }).finally(() => pendingProgress);
     checkCancelled();
-    currentStatus = "validating";
-    await publishState(taskId, jobId, { status: "validating", progress: 99 });
-    await log("视频导出完成，开始检查媒体规格");
-    const outputStats = await stat(outputPath);
-    if (!outputStats.isFile() || outputStats.size < 1024)
-      throw new Error("导出文件为空或不完整");
-    const metadata = await getVideoMetadata(outputPath, { logLevel: "error" });
-    checkCancelled();
-    const expectedDuration = context.job.durationSeconds;
-    const durationIsValid =
-      metadata.durationInSeconds !== null &&
-      Math.abs(metadata.durationInSeconds - expectedDuration) <=
-        1 / spec.fps + 0.001;
-    if (
-      metadata.codec !== "h264" ||
-      metadata.width !== spec.resolution.width ||
-      metadata.height !== spec.resolution.height ||
-      metadata.fps !== spec.fps ||
-      !durationIsValid
-    ) {
-      throw new Error(
-        `视频规格校验失败：${metadata.codec} ${metadata.width}×${metadata.height} ${metadata.fps}fps`,
-      );
-    }
-    const resourceState = await saveRenderedVideo(
-      outputPath,
-      `${safeSongName}_${safeStyleName}_${jobId}.mp4`,
-      [safeSongName, safeStyleName],
-    );
-    publishWorkspace?.(resourceState);
-    await log("已将导出视频保存到资源库");
-    const artifactRoot = outputPath.replace(/\.mp4$/i, "");
-    const specPath = `${artifactRoot}.visual_spec.json`;
-    const audiomapPath = `${artifactRoot}.audiomap.json`;
-    const emotionProfilePath = `${artifactRoot}.emotion_profile.json`;
-    const metadataPath = `${artifactRoot}.meta.json`;
-    await Promise.all([
-      writeFile(specPath, JSON.stringify(spec, null, 2), "utf8"),
-      ...(context.job.audiomap
-        ? [
-            writeFile(
-              audiomapPath,
-              JSON.stringify(context.job.audiomap, null, 2),
-              "utf8",
-            ),
-          ]
-        : []),
-      ...(context.job.emotionProfile
-        ? [
-            writeFile(
-              emotionProfilePath,
-              JSON.stringify(context.job.emotionProfile, null, 2),
-              "utf8",
-            ),
-          ]
-        : []),
-      writeFile(
-        metadataPath,
-        JSON.stringify(
-          {
-            jobId,
-            specPath,
-            audiomapPath: context.job.audiomap ? audiomapPath : null,
-            emotionProfilePath: context.job.emotionProfile
-              ? emotionProfilePath
-              : null,
-            durationSeconds: context.job.durationSeconds,
-            fps: spec.fps,
-            loopFrames: spec.loop.loop_frames,
-            sourceRenderPlanId: context.job.sourceRenderPlanId ?? null,
-            sourceCompilerFingerprint:
-              context.job.sourceCompilerFingerprint ?? null,
-            frozenRender: context.job.frozenRender ?? null,
-            renderStatus: "success",
-            fallbackUsed: Boolean(
-              context.job.fallbackUsed || usedRenderFallback,
-            ),
-            fallbackReason: context.job.fallbackReason ?? null,
-          },
-          null,
-          2,
-        ),
-        "utf8",
-      ),
-    ]);
-    await log("媒体规格检查通过，作业完成");
-    await publishState(taskId, jobId, {
-      status: "completed",
-      progress: 100,
-      outputPath,
-    });
+    await announceValidation(target);
+    await finalizeEncoding(target, parent, checkCancelled);
   } catch (error) {
-    await rm(outputPath, { force: true }).catch(() => undefined);
-    await log(
-      `作业失败：${error instanceof Error ? error.message : "未知错误"}`,
-    ).catch(() => undefined);
     if (
+      !(error instanceof ExportPendingError) &&
       error instanceof Error &&
       (error.name === "TimeoutError" ||
         /operation was aborted due to timeout|timed out/i.test(error.message))
@@ -550,10 +559,16 @@ async function renderPromptVideoJob(jobId: string) {
   const checkCancelled = () => {
     if (cancelledJobs.has(jobId)) throw new Error("视频生成已取消");
   };
-  let outputPath = "";
+  const target = { jobId };
+  const exportParent = initialJob.exportParent ?? "Prompt Videos";
+  const parent = resolveExportParent(exportParent, target);
   let cancellation: ReturnType<typeof makeCancelSignal> | undefined;
   try {
-    await publishPromptState(jobId, { status: "planning", progress: 1 });
+    await publishPromptState(jobId, {
+      status: "planning",
+      progress: 1,
+      exportParent,
+    });
     let spec = initialJob.visualSpec;
     let planner = initialJob.planner;
     if (initialJob.useConfiguredModel && !initialJob.sourceRenderPlanId) {
@@ -592,13 +607,6 @@ async function renderPromptVideoJob(jobId: string) {
       visualSpec: spec,
       planner,
     });
-    const outputDirectory = join(
-      app.getPath("videos"),
-      "Loop Studio",
-      "Prompt Videos",
-    );
-    outputPath = join(outputDirectory, `prompt_${jobId}.mp4`);
-    await mkdir(outputDirectory, { recursive: true });
     const serveUrl = await getTemplateBundle();
     const inputProps = {
       spec,
@@ -632,6 +640,23 @@ async function renderPromptVideoJob(jobId: string) {
       checkCancelled,
     );
     checkCancelled();
+    const outputPath = await prepareExport(
+      parent,
+      {
+        ...target,
+        videoName: `prompt_${jobId}.mp4`,
+        resourceName: `prompt_${jobId.slice(0, 8)}.mp4`,
+        tags: ["提示词生成", "循环背景"],
+        prompt: initialJob.prompt,
+        media: {
+          ...spec.resolution,
+          fps: spec.fps,
+          durationSeconds: initialJob.durationSeconds,
+        },
+      },
+      () => ({}),
+    );
+    checkCancelled();
     cancellation = makeCancelSignal();
     cancelers.set(jobId, cancellation.cancel);
     let lastPublished = 4;
@@ -646,62 +671,27 @@ async function renderPromptVideoJob(jobId: string) {
       x264Preset: "medium",
       concurrency: 2,
       browserExecutable,
-      overwrite: true,
+      overwrite: false,
       cancelSignal: cancellation.cancelSignal,
       timeoutInMilliseconds: remotionRenderTimeoutMs,
       onProgress: ({ progress }) => {
         const current = Math.min(95, 4 + Math.floor(progress * 91));
         if (current === 95 || current - lastPublished >= 2) {
           lastPublished = current;
-          pendingProgress = pendingProgress.then(() =>
-            publishPromptState(jobId, {
-              status: "rendering",
-              progress: current,
-            }),
-          );
+          pendingProgress = pendingProgress
+            .then(() =>
+              publishPromptState(jobId, {
+                status: "rendering",
+                progress: current,
+              }),
+            )
+            .catch((error) => console.error("保存渲染进度失败", jobId, error));
         }
       },
-    });
-    await pendingProgress;
+    }).finally(() => pendingProgress);
     checkCancelled();
-    await publishPromptState(jobId, { status: "validating", progress: 98 });
-    const outputStats = await stat(outputPath);
-    if (!outputStats.isFile() || outputStats.size < 1024)
-      throw new Error("导出文件为空或不完整");
-    const metadata = await getVideoMetadata(outputPath, { logLevel: "error" });
-    const durationIsValid =
-      metadata.durationInSeconds !== null &&
-      Math.abs(metadata.durationInSeconds - initialJob.durationSeconds) <=
-        1 / spec.fps + 0.001;
-    if (
-      metadata.codec !== "h264" ||
-      metadata.width !== spec.resolution.width ||
-      metadata.height !== spec.resolution.height ||
-      metadata.fps !== spec.fps ||
-      !durationIsValid
-    ) {
-      throw new Error(
-        `视频规格校验失败：${metadata.codec} ${metadata.width}×${metadata.height} ${metadata.fps}fps`,
-      );
-    }
-    checkCancelled();
-    const saved = await saveRenderedVideoWithResource(
-      outputPath,
-      `prompt_${jobId.slice(0, 8)}.mp4`,
-      ["提示词生成", "循环背景"],
-      initialJob.prompt,
-    );
-    publishWorkspace?.(saved.state);
-    await publishPromptState(jobId, {
-      status: "completed",
-      progress: 100,
-      outputPath,
-      resourceId: saved.resource.id,
-    });
-  } catch (error) {
-    if (outputPath)
-      await rm(outputPath, { force: true }).catch(() => undefined);
-    throw error;
+    await announceValidation(target);
+    await finalizeEncoding(target, parent, checkCancelled);
   } finally {
     cancelers.delete(jobId);
   }
@@ -712,23 +702,7 @@ async function processQueue(taskId: string, queue: Queue) {
   try {
     while (queue.jobIds.length > 0) {
       const jobId = queue.jobIds.shift()!;
-      activeJobs.add(jobId);
-      try {
-        await renderScheduler.run(jobId, () => renderJob(taskId, jobId));
-      } catch (error) {
-        const status: RenderJob["status"] = cancelledJobs.has(jobId)
-          ? "cancelled"
-          : "failed";
-        cancelledJobs.delete(jobId);
-        const message = error instanceof Error ? error.message : "视频渲染失败";
-        await publishState(taskId, jobId, {
-          status,
-          error: message,
-          log: `作业终止：${message}`,
-        }).catch(() => undefined);
-      } finally {
-        activeJobs.delete(jobId);
-      }
+      await executeQueuedJob({ taskId, jobId }, () => renderJob(taskId, jobId));
     }
   } finally {
     queue.running = false;
@@ -841,21 +815,7 @@ async function processPromptQueue() {
   try {
     while (promptQueue.jobIds.length > 0) {
       const jobId = promptQueue.jobIds.shift()!;
-      activeJobs.add(jobId);
-      try {
-        await renderScheduler.run(jobId, () => renderPromptVideoJob(jobId));
-      } catch (error) {
-        const status: PromptVideoJob["status"] = cancelledJobs.has(jobId)
-          ? "cancelled"
-          : "failed";
-        cancelledJobs.delete(jobId);
-        const message = error instanceof Error ? error.message : "视频生成失败";
-        await publishPromptState(jobId, { status, error: message }).catch(
-          () => undefined,
-        );
-      } finally {
-        activeJobs.delete(jobId);
-      }
+      await executeQueuedJob({ jobId }, () => renderPromptVideoJob(jobId));
     }
   } finally {
     promptQueue.running = false;
@@ -866,79 +826,396 @@ async function processPromptQueue() {
   }
 }
 
-/** 取消正在渲染的作业，或将尚未开始的排队作业标记为取消。 */
-export async function cancelSongRenderJob(taskId: string, jobId: string) {
-  const state = await loadWorkspace();
-  const task = state.tasks.find((item) => item.id === taskId);
-  const job = task?.renderJobs.find((item) => item.id === jobId);
-  if (!job) throw new Error("找不到视频生成作业");
-  const cancel = cancelers.get(jobId);
-  if (cancel) {
-    cancelledJobs.add(jobId);
-    cancel();
-    return state;
-  }
-  if (activeJobs.has(jobId)) {
-    cancelledJobs.add(jobId);
-    return state;
-  }
-  const updated = await updateRenderJob(taskId, jobId, { status: "cancelled" });
-  publishWorkspace?.(updated);
-  return updated;
+const terminalSchema = z.object({
+  status: z.enum(["failed", "cancelled"]),
+  error: z.string().optional(),
+});
+type TerminalRecord = z.infer<typeof terminalSchema>;
+const pendingTerminals = new Map<string, TerminalRecord>();
+const cancellationWrites = new Map<string, Promise<void>>();
+const recoveryIssues = new Map<string | null, RenderRecoveryIssue>();
+const runningRecoveries = new Map<string, Promise<void>>();
+const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const retryDelays = [1000, 3000, 10_000];
+const retryCounts = new Map<string, number>();
+let publishRecovery: ((issues: RenderRecoveryIssue[]) => void) | undefined;
+
+export function setRenderRecoveryPublisher(publish: typeof publishRecovery) {
+  publishRecovery = publish;
 }
 
-/** 取消排队或正在渲染的提示词视频作业。 */
-export async function cancelPromptVideoJob(jobId: string) {
-  const state = await loadWorkspace();
-  const job = state.promptVideoJobs.find((item) => item.id === jobId);
-  if (!job) throw new Error("找不到提示词视频作业");
-  const cancel = cancelers.get(jobId);
-  if (cancel || activeJobs.has(jobId)) {
-    cancelledJobs.add(jobId);
-    cancel?.();
-    return state;
-  }
-  const updated = await updatePromptVideoJob(jobId, { status: "cancelled" });
-  publishWorkspace?.(updated);
-  return updated;
+export function getRenderRecoveryIssues() {
+  return [...recoveryIssues.values()];
 }
 
-/** 启动时恢复上次退出前仍处于活动状态的渲染作业。 */
-export async function resumeQueuedRenderJobs() {
+function reportRecovery(jobId: string | null, message: string) {
+  console.error(message);
+  recoveryIssues.set(jobId, { jobId, message });
+  publishRecovery?.(getRenderRecoveryIssues());
+}
+
+function clearRecovery(jobId: string | null) {
+  if (jobId) {
+    clearTimeout(retryTimers.get(jobId));
+    retryTimers.delete(jobId);
+    retryCounts.delete(jobId);
+  }
+  if (recoveryIssues.delete(jobId))
+    publishRecovery?.(getRenderRecoveryIssues());
+}
+
+function formatError(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function findJob(state: WorkspaceState, target: ExportTarget) {
+  return target.taskId
+    ? state.tasks
+        .find((task) => task.id === target.taskId)
+        ?.renderJobs.find((job) => job.id === target.jobId)
+    : state.promptVideoJobs.find((job) => job.id === target.jobId);
+}
+
+function findTarget(state: WorkspaceState, jobId: string): ExportTarget {
+  const task = state.tasks.find(({ renderJobs }) =>
+    renderJobs.some((job) => job.id === jobId),
+  );
+  if (task) return { taskId: task.id, jobId };
+  if (state.promptVideoJobs.some((job) => job.id === jobId)) return { jobId };
+  throw new Error("找不到视频生成作业");
+}
+
+function isTerminal(job: RenderJob | PromptVideoJob) {
+  return ["completed", "failed", "cancelled"].includes(job.status);
+}
+
+const terminalDirectory = () =>
+  join(app.getPath("userData"), "workspace", "recovery");
+
+function terminalRecordPath(jobId: string) {
+  return join(terminalDirectory(), z.uuid().parse(jobId) + ".json");
+}
+
+async function applyTerminal(
+  target: ExportTarget,
+  terminal: TerminalRecord,
+  path: string,
+) {
   const state = await loadWorkspace();
-  for (const task of state.tasks) {
-    const queuedJobs = task.renderJobs.filter(
-      (job) =>
-        job.status === "planning" ||
-        job.status === "queued" ||
-        job.status === "rendering" ||
-        job.status === "validating",
-    );
-    if (queuedJobs.length) {
-      for (const job of queuedJobs)
-        await updateRenderJob(task.id, job.id, { status: "queued" });
-      const queue = queues.get(task.id) ?? { jobIds: [], running: false };
-      queue.jobIds.push(...queuedJobs.map((job) => job.id));
-      queues.set(task.id, queue);
-      if (!queue.running) {
-        queue.running = true;
-        void processQueue(task.id, queue);
-      }
+  const job = findJob(state, target);
+  if (
+    job &&
+    job.status !== "completed" &&
+    (job.status !== terminal.status || job.error !== terminal.error)
+  ) {
+    if (target.taskId) {
+      await publishState(target.taskId, target.jobId, {
+        ...terminal,
+        log: terminal.error ? `作业终止：${terminal.error}` : "作业已取消",
+      });
+    } else {
+      await publishPromptState(target.jobId, terminal);
     }
   }
-  const queuedPromptJobs = state.promptVideoJobs.filter(
-    (job) =>
-      job.status === "planning" ||
-      job.status === "queued" ||
-      job.status === "rendering" ||
-      job.status === "validating",
-  );
-  for (const job of queuedPromptJobs)
-    await updatePromptVideoJob(job.id, { status: "queued", progress: 0 });
-  promptQueue.jobIds.push(...queuedPromptJobs.map((job) => job.id));
-  if (promptQueue.jobIds.length && !promptQueue.running) {
-    promptQueue.running = true;
-    void processPromptQueue();
+  await rm(path, { force: true });
+  pendingTerminals.delete(target.jobId);
+}
+
+async function persistTerminal(target: ExportTarget, terminal: TerminalRecord) {
+  const path = terminalRecordPath(target.jobId);
+  pendingTerminals.set(target.jobId, terminal);
+  let journalError: unknown;
+  try {
+    const cancellationWrite = cancellationWrites.get(target.jobId);
+    if (cancellationWrite) await cancellationWrite;
+    else await writeTerminalRecord(path, terminal);
+  } catch (error) {
+    journalError = error;
+    console.error("写入作业恢复记录失败", path, error);
   }
-  publishWorkspace?.(await loadWorkspace());
+  try {
+    await applyTerminal(target, terminal, path);
+  } catch (error) {
+    const journalDetails = journalError
+      ? `；恢复记录写入失败：${formatError(journalError)}`
+      : "";
+    throw new Error(
+      `保存或清理${terminal.status === "failed" ? "失败" : "取消"}终态失败：${formatError(error)}${journalDetails}`,
+      { cause: error },
+    );
+  }
+}
+
+async function writeTerminalRecord(path: string, terminal: TerminalRecord) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeAtomicJson(path, terminal);
+}
+
+async function announceValidation(target: ExportTarget) {
+  try {
+    if (target.taskId)
+      await publishState(target.taskId, target.jobId, {
+        status: "validating",
+        progress: 99,
+      });
+    else
+      await publishPromptState(target.jobId, {
+        status: "validating",
+        progress: 98,
+      });
+  } catch (error) {
+    console.error("保存视频校验进度失败", target.jobId, error);
+  }
+}
+
+function scheduleRecovery(target: ExportTarget) {
+  if (retryTimers.has(target.jobId)) return;
+  const attempt = retryCounts.get(target.jobId) ?? 0;
+  const delay = retryDelays[attempt];
+  if (delay === undefined) return;
+  retryCounts.set(target.jobId, attempt + 1);
+  retryTimers.set(
+    target.jobId,
+    setTimeout(() => {
+      retryTimers.delete(target.jobId);
+      void recoverJob(target, false);
+    }, delay),
+  );
+}
+
+function finishActiveJob(jobId: string) {
+  activeJobs.delete(jobId);
+  cancelledJobs.delete(jobId);
+  publishingJobs.delete(jobId);
+  cancellationWrites.delete(jobId);
+}
+
+async function executeQueuedJob(
+  target: ExportTarget,
+  render: () => Promise<void>,
+) {
+  const { jobId } = target;
+  if (activeJobs.has(jobId) || recoveryIssues.has(jobId)) return;
+  activeJobs.add(jobId);
+  try {
+    const job = findJob(await loadWorkspace(), target);
+    if (!job || isTerminal(job)) return;
+    await renderScheduler.run(jobId, () => {
+      if (cancelledJobs.has(jobId)) throw new Error("视频生成已取消");
+      return render();
+    });
+    clearRecovery(jobId);
+  } catch (error) {
+    if (error instanceof ExportPendingError) {
+      reportRecovery(jobId, `导出待恢复（${jobId}）：${error.message}`);
+      scheduleRecovery(target);
+    } else {
+      const cancelled = cancelledJobs.has(jobId);
+      try {
+        await persistTerminal(target, {
+          status: cancelled ? "cancelled" : "failed",
+          error: cancelled ? undefined : formatError(error).slice(0, 500),
+        });
+        clearRecovery(jobId);
+      } catch (saveError) {
+        reportRecovery(
+          jobId,
+          `作业终态待保存（${jobId}）：${formatError(saveError)}。作业结果：${formatError(error)}`,
+        );
+        scheduleRecovery(target);
+      }
+    }
+  } finally {
+    finishActiveJob(jobId);
+  }
+}
+
+function enqueueRecoveredJob({ taskId, jobId }: ExportTarget) {
+  const queue = taskId
+    ? (queues.get(taskId) ?? { jobIds: [], running: false })
+    : promptQueue;
+  if (queue.jobIds.includes(jobId)) return;
+  queue.jobIds.push(jobId);
+  if (taskId) queues.set(taskId, queue);
+  if (queue.running) return;
+  queue.running = true;
+  if (taskId) void processQueue(taskId, queue);
+  else void processPromptQueue();
+}
+
+/** 优先回放已知终态，其次按磁盘上的产物阶段继续导出。 */
+function recoverJob(target: ExportTarget, explicitRetry: boolean) {
+  const current = runningRecoveries.get(target.jobId);
+  if (current) return current;
+  const operation = checkJobRecovery(target, explicitRetry).finally(() => {
+    runningRecoveries.delete(target.jobId);
+  });
+  runningRecoveries.set(target.jobId, operation);
+  return operation;
+}
+
+async function checkJobRecovery(target: ExportTarget, explicitRetry: boolean) {
+  const { taskId, jobId } = target;
+  if (activeJobs.has(jobId)) return;
+  activeJobs.add(jobId);
+  let enqueue = false;
+  try {
+    const state = await loadWorkspace();
+    const job = findJob(state, target);
+    const recordPath = terminalRecordPath(jobId);
+    const pending = pendingTerminals.get(jobId);
+    if (pending) {
+      await persistTerminal(target, pending);
+    } else if (await statIfPresent(recordPath)) {
+      const record = terminalSchema.parse(
+        JSON.parse(await readFile(recordPath, "utf8")),
+      );
+      await applyTerminal(target, record, recordPath);
+    } else if (job && !isTerminal(job)) {
+      if (job.exportParent) {
+        const parent = resolveExportParent(job.exportParent, target);
+        const inspection = await inspectExport(
+          parent,
+          target,
+          inspectUnmarkedVideo,
+        );
+        if (inspection.stage === "published") {
+          await recordPublishedExport(inspection.result);
+        } else if (inspection.stage === "encoded") {
+          const published = await publishExport(parent, inspection, () =>
+            publishingJobs.add(jobId),
+          );
+          await recordPublishedExport(published);
+        } else if (
+          job.status === "queued" ||
+          explicitRetry ||
+          (inspection.stage === "incomplete" && inspection.truncated)
+        ) {
+          if (inspection.stage === "incomplete") {
+            // 保留已确认不完整的尝试，给同一作业的新编码让出暂存路径。
+            await rename(
+              inspection.staged,
+              `${inspection.staged}.incomplete-${randomUUID()}`,
+            );
+          }
+          enqueue = true;
+        } else {
+          reportRecovery(
+            jobId,
+            `作业在编码凭据生成前退出（${jobId}）。可手动重试导出`,
+          );
+          return;
+        }
+      } else {
+        if (job.status === "queued" || explicitRetry) {
+          enqueue = true;
+        } else {
+          reportRecovery(
+            jobId,
+            `作业缺少当前导出提交信息（${jobId}）。无法判断是否存在已编码未提交的产物，请手动重试导出`,
+          );
+          return;
+        }
+      }
+    }
+    if (enqueue) {
+      if (taskId)
+        await publishState(taskId, jobId, { status: "queued", progress: 0 });
+      else await publishPromptState(jobId, { status: "queued", progress: 0 });
+    }
+    clearRecovery(jobId);
+  } catch (error) {
+    reportRecovery(
+      jobId,
+      `视频作业恢复受阻（${jobId}）：${formatError(error)}`,
+    );
+    scheduleRecovery(target);
+    enqueue = false;
+  } finally {
+    finishActiveJob(jobId);
+  }
+  if (enqueue) enqueueRecoveredJob(target);
+}
+
+async function cancelJob(target: ExportTarget) {
+  const { jobId } = target;
+  const state = await loadWorkspace();
+  const job = findJob(state, target);
+  if (!job) throw new Error("找不到视频生成作业");
+  if (isTerminal(job)) return state;
+  if (
+    publishingJobs.has(jobId) ||
+    runningRecoveries.has(jobId) ||
+    recoveryIssues.has(jobId)
+  )
+    throw new Error("作业正在提交或等待恢复，请先处理导出结果");
+  if (pendingTerminals.has(jobId)) return state;
+  if (activeJobs.has(jobId)) {
+    if (cancelledJobs.has(jobId)) return state;
+    cancelledJobs.add(jobId);
+    const recordPath = terminalRecordPath(jobId);
+    const terminal = { status: "cancelled" } as const;
+    const write = writeTerminalRecord(recordPath, terminal);
+    cancellationWrites.set(jobId, write);
+    cancelers.get(jobId)?.();
+    try {
+      await write;
+    } catch (error) {
+      console.error("无法预写作业取消记录", recordPath, error);
+    }
+    return state;
+  }
+  if (job.status !== "queued") throw new Error("作业正在检查恢复状态");
+  activeJobs.add(jobId);
+  try {
+    await persistTerminal(target, { status: "cancelled" });
+    return await loadWorkspace();
+  } catch (error) {
+    reportRecovery(
+      jobId,
+      `作业取消终态待保存（${jobId}）：${formatError(error)}`,
+    );
+    scheduleRecovery(target);
+    return state;
+  } finally {
+    finishActiveJob(jobId);
+  }
+}
+
+export const cancelSongRenderJob = (taskId: string, jobId: string) =>
+  cancelJob({ taskId, jobId });
+export const cancelPromptVideoJob = (jobId: string) => cancelJob({ jobId });
+
+export async function retryRenderRecovery(jobId: string | null) {
+  if (!recoveryIssues.has(jobId)) return;
+  if (jobId === null) return resumeQueuedRenderJobs();
+  const target = findTarget(await loadWorkspace(), jobId);
+  clearTimeout(retryTimers.get(jobId));
+  retryTimers.delete(jobId);
+  retryCounts.delete(jobId);
+  await recoverJob(target, true);
+}
+
+export async function resumeQueuedRenderJobs() {
+  try {
+    const state = await loadWorkspace();
+    const directory = terminalDirectory();
+    const records = new Set(
+      (await statIfPresent(directory)) ? await readdir(directory) : [],
+    );
+    const needsRecovery = (job: RenderJob | PromptVideoJob) =>
+      !isTerminal(job) ||
+      records.has(job.id + ".json") ||
+      pendingTerminals.has(job.id);
+    for (const task of state.tasks) {
+      for (const job of task.renderJobs)
+        if (needsRecovery(job))
+          await recoverJob({ taskId: task.id, jobId: job.id }, false);
+    }
+    for (const job of state.promptVideoJobs)
+      if (needsRecovery(job)) await recoverJob({ jobId: job.id }, false);
+    clearRecovery(null);
+  } catch (error) {
+    reportRecovery(null, `读取工作区以恢复视频作业失败：${formatError(error)}`);
+  }
 }

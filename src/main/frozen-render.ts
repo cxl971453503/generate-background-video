@@ -51,17 +51,16 @@ export function validateFrozenRender(
   }
   const hasAudio = map?.source === "audio";
   const end = audio.startSeconds + audio.sourceSeconds;
-  const hasMappedBeats =
-    (timing.version === 1 || map?.beat_status) &&
-    map?.beats.some((beat) => beat >= audio.startSeconds && beat < end);
+  const hasMappedBeats = map?.beats.some(
+    (beat) => beat >= audio.startSeconds && beat < end,
+  );
   if (
     Math.abs(audio.sourceSeconds / audio.rate - loopFrames / fps) > 1e-8 ||
     audio.seamFrames > Math.max(1, Math.floor(loopFrames / 4)) ||
     Boolean(timing.audioFileFingerprint) !== hasAudio ||
     (audio.beatSource === "map") !== Boolean(hasMappedBeats) ||
-    (timing.version === 2 &&
-      (audio.bpm !== (hasMappedBeats ? map?.bpm : null) ||
-        audio.beatOffsetSeconds !== (hasMappedBeats ? map?.beats[0] : 0))) ||
+    audio.bpm !== (hasMappedBeats ? map?.bpm : null) ||
+    audio.beatOffsetSeconds !== (hasMappedBeats ? map?.beats[0] : 0) ||
     (hasAudio &&
       (end > map.duration_seconds + 1e-8 ||
         (audio.mode !== "source_sync" && audio.mode !== "song_overview"))) ||

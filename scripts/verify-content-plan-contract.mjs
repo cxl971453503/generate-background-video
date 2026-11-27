@@ -1824,11 +1824,11 @@ try {
         .recognitionIssue,
     );
   assert.equal(buildReferenceAudiomap(score).beat_status, "unknown");
-  const legacyScore = {
+  const unreviewedScore = {
     ...score,
     tempoBpm: { ...score.tempoBpm, confirmed: true },
   };
-  assert.equal(buildReferenceAudiomap(legacyScore).bpm, null);
+  assert.equal(buildReferenceAudiomap(unreviewedScore).bpm, null);
   const reviewed = (value) => ({
     ...score.tempoBpm,
     value,
@@ -1943,36 +1943,6 @@ try {
     /编译快照/,
   );
   assert.throws(() => validateFrozenRender(undefined, spec, music), /重新编译/);
-  const { beat_status: _legacyBeatStatus, ...legacyMap } = {
-    ...music,
-    bpm: 120,
-  };
-  const legacyAudio = {
-    ...sync,
-    beatSource: "map",
-    bpm: 120,
-    beatOffsetSeconds: legacyMap.beats[0],
-  };
-  const legacy = freezeRender(spec, {
-    ...approved.timing,
-    version: 1,
-    audio: legacyAudio,
-    audioMapFingerprint: fingerprintJson(legacyMap),
-  });
-  assert.equal(validateFrozenRender(legacy, spec, legacyMap).timing.version, 1);
-  assert.equal(
-    resolveAudioTiming(spec, legacyMap, ["section"]).beatSource,
-    "none",
-  );
-  const legacyClock = makeAudioClock(
-    { ...legacyAudio, beatSource: "bpm" },
-    30,
-    600,
-    legacyMap,
-    true,
-  );
-  assert.ok(legacyClock.beats.length > 0);
-
   const video = resolveVideoTiming(600, 30, 2.13);
   const playback = getVideoPlayback(video);
   assert.equal(600 % video.periodFrames, 0);

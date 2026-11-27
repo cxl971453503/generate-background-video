@@ -56,7 +56,10 @@ import {
   enqueuePromptVideoJob,
   enqueueSongRenderJobs,
   enqueueSongVisualPlanRenderJob,
+  getRenderRecoveryIssues,
   resumeQueuedRenderJobs,
+  retryRenderRecovery,
+  setRenderRecoveryPublisher,
   setWorkspacePublisher,
 } from "./render-service";
 import {
@@ -75,6 +78,8 @@ const sharedUserDataDirectory = join(
   "song-loop-studio",
 );
 app.setPath("userData", sharedUserDataDirectory);
+const ownsWorkspace = app.requestSingleInstanceLock();
+if (!ownsWorkspace) app.quit();
 let mainWindow: BrowserWindow | null = null;
 
 function getRendererEntry(): string {
@@ -123,16 +128,21 @@ function handleRendererRequest(
   });
 }
 
-/** 将最新工作区推送给当前 Renderer，并返回同一份状态供 IPC 响应使用。 */
-function publishWorkspace(state: Awaited<ReturnType<typeof loadWorkspace>>) {
+/** 只向当前受信任的 Renderer 广播主进程事件。 */
+function sendToRenderer(channel: string, payload: unknown) {
   const contents = mainWindow?.webContents;
   if (
     contents &&
     !contents.isDestroyed() &&
     isTrustedRendererUrl(contents.getURL())
   ) {
-    contents.send("workspace:changed", state);
+    contents.send(channel, payload);
   }
+}
+
+/** 广播工作区，并返回同一份状态供 IPC 响应使用。 */
+function publishWorkspace(state: Awaited<ReturnType<typeof loadWorkspace>>) {
+  sendToRenderer("workspace:changed", state);
   return state;
 }
 
@@ -182,7 +192,21 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  if (!ownsWorkspace) return;
+  app.on("second-instance", () => {
+    if (mainWindow?.isMinimized()) mainWindow.restore();
+    mainWindow?.focus();
+  });
   setWorkspacePublisher(publishWorkspace);
+  setRenderRecoveryPublisher((issues) =>
+    sendToRenderer("render:recovery-changed", issues),
+  );
+  handleRendererRequest("render:recovery-issues", getRenderRecoveryIssues);
+  handleRendererRequest("render:retry-recovery", async (jobId: unknown) => {
+    if (jobId !== null && typeof jobId !== "string")
+      throw new Error("视频作业 ID 无效");
+    await retryRenderRecovery(jobId);
+  });
   handleRendererRequest("docs:open-remotion", async (docsPath: unknown) => {
     if (typeof docsPath !== "string" || !/^\/docs\/[a-z0-9/-]+$/.test(docsPath))
       throw new Error("Remotion 文档路径无效");
@@ -761,6 +785,10 @@ app.whenReady().then(async () => {
     if (typeof jobId !== "string") throw new Error("提示词视频作业 ID 无效");
     return cancelPromptVideoJob(jobId);
   });
+  handleRendererRequest("prompt-video:show-output", async (jobId: unknown) => {
+    if (typeof jobId !== "string") throw new Error("提示词视频作业 ID 无效");
+    shell.showItemInFolder(await getRenderOutputPath(undefined, jobId));
+  });
 
   createWindow();
   void resumeQueuedRenderJobs();
@@ -771,13 +799,14 @@ app.whenReady().then(async () => {
 
 /** 只返回应用视频目录中的已存在结果，避免打开或复制任意本地路径。 */
 async function getRenderOutputPath(
-  taskId: string,
+  taskId: string | undefined,
   jobId: string,
 ): Promise<string> {
   const state = await loadWorkspace();
-  const outputPath = state.tasks
-    .find((task) => task.id === taskId)
-    ?.renderJobs.find((job) => job.id === jobId)?.outputPath;
+  const jobs = taskId
+    ? state.tasks.find((task) => task.id === taskId)?.renderJobs
+    : state.promptVideoJobs;
+  const outputPath = jobs?.find((job) => job.id === jobId)?.outputPath;
   if (!outputPath) throw new Error("此作业尚无可用视频文件");
   const exportRoot = resolve(app.getPath("videos"), "Loop Studio");
   const resolvedOutput = resolve(outputPath);

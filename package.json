@@ -12,7 +12,8 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "verify:content-plan": "node scripts/verify-content-plan-contract.mjs",
-    "verify:render": "node scripts/verify-render.mjs"
+    "verify:render": "node scripts/verify-render.mjs",
+    "verify:render-recovery": "node scripts/verify-render-recovery.mjs"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.543",

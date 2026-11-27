@@ -6,6 +6,7 @@ import type {
   ImageProviderConfigInput,
   ImageProviderSettings,
   RecognitionReview,
+  RenderRecoveryIssue,
   ResourceImportResult,
   ScoreImportResult,
   SongProfile,
@@ -283,6 +284,21 @@ const api = {
   /** 将指定作业的完整输出路径复制到系统剪贴板。 */
   copyRenderOutputPath: (taskId: string, jobId: string): Promise<void> =>
     ipcRenderer.invoke("render:copy-output-path", taskId, jobId),
+  getRenderRecoveryIssues: (): Promise<RenderRecoveryIssue[]> =>
+    ipcRenderer.invoke("render:recovery-issues"),
+  retryRenderRecovery: (jobId: string | null): Promise<void> =>
+    ipcRenderer.invoke("render:retry-recovery", jobId),
+  onRenderRecoveryChanged: (
+    callback: (issues: RenderRecoveryIssue[]) => void,
+  ) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      issues: RenderRecoveryIssue[],
+    ) => callback(issues);
+    ipcRenderer.on("render:recovery-changed", listener);
+    return () =>
+      ipcRenderer.removeListener("render:recovery-changed", listener);
+  },
   /** 创建并排队一个由提示词驱动的本地视频生成作业。 */
   startPromptVideo: (
     prompt: string,
@@ -306,6 +322,8 @@ const api = {
   /** 取消一个排队中或正在执行的提示词视频作业。 */
   cancelPromptVideo: (jobId: string): Promise<WorkspaceState> =>
     ipcRenderer.invoke("prompt-video:cancel", jobId),
+  showPromptVideoOutput: (jobId: string): Promise<void> =>
+    ipcRenderer.invoke("prompt-video:show-output", jobId),
   /** 在默认浏览器中打开 Remotion 官方文档白名单页面。 */
   openRemotionDocs: (docsPath: string): Promise<void> =>
     ipcRenderer.invoke("docs:open-remotion", docsPath),

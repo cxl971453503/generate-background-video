@@ -1,5 +1,6 @@
 import { app, nativeImage } from "electron";
 import {
+  copyFile,
   mkdir,
   open,
   readFile,
@@ -82,6 +83,16 @@ import {
   freezeRender,
   validateFrozenRender,
 } from "./frozen-render";
+import {
+  exportDirectories,
+  removePublishedExport,
+  statIfPresent,
+  syncDirectory,
+  syncFile,
+  verifyDigest,
+  writeAtomicJson,
+  type PublishedExport,
+} from "./render-export";
 
 /** 返回当前用户的工作区数据目录。 */
 const dataDirectory = () => join(app.getPath("userData"), "workspace");
@@ -630,12 +641,11 @@ async function loadWorkspaceOnce(): Promise<WorkspaceState> {
     if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.tasks)) {
       throw new Error("工作区数据格式无效");
     }
-    const resources = Array.isArray(parsed.resources)
-      ? parsed.resources.map((resource) => ({
-          ...resource,
-          tags: Array.isArray(resource.tags) ? resource.tags : [],
-        }))
-      : [];
+    if (!Array.isArray(parsed.resources))
+      throw new Error("工作区资源数据格式无效");
+    if (!Array.isArray(parsed.promptVideoJobs))
+      throw new Error("工作区提示词视频作业数据格式无效");
+    const resources = parsed.resources;
     const tasks = await Promise.all(
       parsed.tasks.map(async (task) => {
         const restored = {
@@ -764,9 +774,7 @@ async function loadWorkspaceOnce(): Promise<WorkspaceState> {
       ...parsed,
       tasks,
       resources,
-      promptVideoJobs: Array.isArray(parsed.promptVideoJobs)
-        ? parsed.promptVideoJobs
-        : [],
+      promptVideoJobs: parsed.promptVideoJobs,
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -794,9 +802,7 @@ export async function saveWorkspace(
 ): Promise<WorkspaceState> {
   await mkdir(dataDirectory(), { recursive: true });
   const next = { ...state, updatedAt: new Date().toISOString() };
-  const tempPath = statePath() + "." + randomUUID() + ".tmp";
-  await writeFile(tempPath, JSON.stringify(next, null, 2), "utf8");
-  await rename(tempPath, statePath());
+  await writeAtomicJson(statePath(), next);
   return next;
 }
 
@@ -879,10 +885,17 @@ async function deleteSongTaskUnsafe(
     }
     const exportRoot = resolve(app.getPath("videos"), "Loop Studio");
     for (const job of task.renderJobs) {
-      if (!job.outputPath) continue;
+      if (!job.outputPath || !job.exportParent) continue;
       const outputPath = resolve(job.outputPath);
-      if (outputPath.startsWith(exportRoot + sep))
-        await rm(outputPath, { force: true });
+      const { published } = exportDirectories(
+        resolve(exportRoot, job.exportParent),
+        job.id,
+      );
+      if (
+        published.startsWith(exportRoot + sep) &&
+        dirname(outputPath) === published
+      )
+        await removePublishedExport(outputPath);
     }
   }
   state.tasks = state.tasks.filter((task) => task.id !== taskId);
@@ -1678,42 +1691,109 @@ async function saveGeneratedImageUnsafe(
 }
 
 /** 将成功导出的视频复制到资源库，供用户集中查看和后续复用。 */
-async function saveRenderedVideoUnsafe(
-  sourcePath: string,
-  name: string,
-  tags: string[],
-): Promise<WorkspaceState> {
-  return (await saveRenderedVideoResultUnsafe(sourcePath, name, tags)).state;
+async function prepareRenderedResource(
+  result: PublishedExport,
+): Promise<ResourceAsset> {
+  const relativePath = join(
+    "resources",
+    "rendered",
+    result.resourceId + ".mp4",
+  );
+  const destination = join(dataDirectory(), relativePath);
+  await mkdir(dirname(destination), { recursive: true });
+  if (!(await statIfPresent(destination))) {
+    const temporary = destination + ".part";
+    const partial = await statIfPresent(temporary);
+    if (partial && !partial.isFile())
+      throw new Error(`资源库临时文件类型无效：${temporary}`);
+    await copyFile(result.outputPath, temporary);
+    await syncFile(temporary);
+    await verifyDigest(temporary, result.video);
+    await rename(temporary, destination);
+    await syncDirectory(dirname(destination));
+  } else {
+    await verifyDigest(destination, result.video);
+  }
+  return {
+    id: result.resourceId,
+    sourceJobId: result.jobId,
+    sha256: result.video.sha256,
+    name: result.resourceName,
+    kind: "video",
+    mimeType: "video/mp4",
+    size: result.video.size,
+    width: result.media.width,
+    height: result.media.height,
+    durationSeconds: result.media.durationSeconds,
+    relativePath,
+    source: "rendered",
+    assetKey: `rendered_${result.jobId}`,
+    prompt: result.prompt,
+    tags: result.tags.filter(Boolean).slice(0, 12),
+    createdAt: new Date().toISOString(),
+  };
 }
 
-/** 将成功导出的视频复制到资源库，并返回刚创建的资源记录。 */
-async function saveRenderedVideoResultUnsafe(
-  sourcePath: string,
-  name: string,
-  tags: string[],
-  prompt?: string,
-): Promise<{ state: WorkspaceState; resource: ResourceAsset }> {
-  const state = await loadWorkspace();
-  const fileStats = await stat(sourcePath);
-  if (
-    !fileStats.isFile() ||
-    fileStats.size < 1 ||
-    fileStats.size > maxResourceVideoBytes
-  )
-    throw new Error("视频过大，无法复制到资源库");
-  const bytes = await readFile(sourcePath);
-  const resource = await storeResourceBytesUnsafe({
-    name,
-    bytes,
-    kind: "video",
-    source: "rendered",
-    assetKey: `rendered_${randomUUID()}`,
-    prompt,
+/** 一次工作区提交同时关联同一个资源 ID 和完成终态。 */
+export const commitRenderedExport = (result: PublishedExport) =>
+  serializeMutation(async () => {
+    const state = structuredClone(await loadWorkspace());
+    const task = result.taskId
+      ? state.tasks.find((item) => item.id === result.taskId)
+      : undefined;
+    const job = result.taskId
+      ? task?.renderJobs.find((item) => item.id === result.jobId)
+      : state.promptVideoJobs.find((item) => item.id === result.jobId);
+    if (!job || job.status === "failed" || job.status === "cancelled")
+      throw new Error(`无法关联已终止或不存在的作业：${result.jobId}`);
+    const libraryStatus =
+      result.video.size > maxResourceVideoBytes
+        ? "skipped_size_limit"
+        : "saved";
+    const matches = state.resources.filter(
+      (item) =>
+        item.sourceJobId === result.jobId || item.id === result.resourceId,
+    );
+    if (matches.length > 1)
+      throw new Error(`作业存在多条资源记录：${result.jobId}`);
+    let [resource] = matches;
+    if (resource) {
+      if (
+        libraryStatus !== "saved" ||
+        resource.source !== "rendered" ||
+        resource.kind !== "video" ||
+        resource.id !== result.resourceId ||
+        resource.sourceJobId !== result.jobId ||
+        resource.sha256 !== result.video.sha256
+      )
+        throw new Error(`作业资源记录冲突：${result.jobId}`);
+      await verifyDigest(resolveResourcePath(resource), result.video);
+    }
+    if (
+      job.status === "completed" &&
+      job.outputPath === result.outputPath &&
+      job.libraryStatus === libraryStatus &&
+      job.resourceId === resource?.id &&
+      (libraryStatus === "skipped_size_limit" || resource)
+    )
+      return state;
+    if (libraryStatus === "saved" && !resource) {
+      resource = await prepareRenderedResource(result);
+      state.resources.push(resource);
+    }
+    job.status = "completed";
+    job.progress = 100;
+    job.outputPath = result.outputPath;
+    job.resourceId = resource?.id;
+    job.libraryStatus = libraryStatus;
+    job.error = undefined;
+    job.updatedAt = new Date().toISOString();
+    if (task && "songTaskId" in job) {
+      appendRenderJobLog(job, "媒体规格检查通过，导出已完成", job.updatedAt);
+      refreshSongRenderStatus(task, job.updatedAt);
+    }
+    return saveWorkspace(state);
   });
-  resource.tags = tags.filter(Boolean).slice(0, 12);
-  state.resources.push(resource);
-  return { state: await saveWorkspace(state), resource };
-}
 
 /** 从资源库删除一个文件及其记录。 */
 async function removeResourceUnsafe(
@@ -2331,18 +2411,15 @@ async function createApprovedPromptPlanJobUnsafe(
   return { state: await saveWorkspace(state), job };
 }
 
-/** 更新独立提示词视频作业的状态、输出或错误。 */
+/** 更新独立提示词视频作业的状态、进度或错误。 */
 async function updatePromptVideoJobUnsafe(
   jobId: string,
-  update: {
-    status?: PromptVideoJob["status"];
-    progress?: number;
-    outputPath?: string;
-    resourceId?: string;
-    error?: string;
-    visualSpec?: unknown;
-    planner?: string;
-  },
+  update: Partial<
+    Pick<
+      PromptVideoJob,
+      "status" | "progress" | "exportParent" | "error" | "planner"
+    >
+  > & { visualSpec?: unknown },
 ): Promise<WorkspaceState> {
   const state = await loadWorkspace();
   const job = state.promptVideoJobs.find((item) => item.id === jobId);
@@ -2350,8 +2427,7 @@ async function updatePromptVideoJobUnsafe(
   if (update.status) job.status = update.status;
   if (update.progress !== undefined)
     job.progress = Math.max(0, Math.min(100, Math.round(update.progress)));
-  if (update.outputPath !== undefined) job.outputPath = update.outputPath;
-  if (update.resourceId !== undefined) job.resourceId = update.resourceId;
+  if (update.exportParent !== undefined) job.exportParent = update.exportParent;
   if (update.error !== undefined) job.error = update.error.slice(0, 500);
   if (update.visualSpec !== undefined)
     job.visualSpec = visualSpecSchema.parse(update.visualSpec);
@@ -2360,17 +2436,14 @@ async function updatePromptVideoJobUnsafe(
   return saveWorkspace(state);
 }
 
-/** 更新渲染作业状态、进度、错误或输出路径，并重算歌曲任务状态。 */
+/** 更新渲染作业状态、进度或错误，并重算歌曲任务状态。 */
 async function updateRenderJobUnsafe(
   taskId: string,
   jobId: string,
-  update: {
-    status: RenderJob["status"];
-    progress?: number;
-    outputPath?: string;
-    error?: string;
-    log?: string;
-  },
+  update: Pick<RenderJob, "status"> &
+    Partial<Pick<RenderJob, "progress" | "exportParent" | "error">> & {
+      log?: string;
+    },
 ): Promise<WorkspaceState> {
   const state = await loadWorkspace();
   const task = state.tasks.find((item) => item.id === taskId);
@@ -2382,16 +2455,22 @@ async function updateRenderJobUnsafe(
     job.progress =
       update.status === "queued" ? progress : Math.max(job.progress, progress);
   }
-  if (update.outputPath !== undefined) job.outputPath = update.outputPath;
+  if (update.exportParent !== undefined) job.exportParent = update.exportParent;
   if (update.error !== undefined) job.error = update.error;
-  if (update.log?.trim()) {
-    const message = update.log.trim().slice(0, 500);
-    job.logs = [
-      ...(job.logs ?? []),
-      { at: new Date().toISOString(), message },
-    ].slice(-100);
-  }
   job.updatedAt = new Date().toISOString();
+  if (update.log?.trim()) appendRenderJobLog(job, update.log, job.updatedAt);
+  refreshSongRenderStatus(task, job.updatedAt);
+  return saveWorkspace(state);
+}
+
+function appendRenderJobLog(job: RenderJob, message: string, at: string) {
+  job.logs = [
+    ...(job.logs ?? []),
+    { at, message: message.trim().slice(0, 500) },
+  ].slice(-100);
+}
+
+function refreshSongRenderStatus(task: SongTask, updatedAt: string) {
   const latestJobsByStyle = new Map<string, RenderJob>();
   for (const item of task.renderJobs.filter(
     (renderJob) => !renderJob.sourceRenderPlanId,
@@ -2434,8 +2513,7 @@ async function updateRenderJobUnsafe(
         : task.scoreAssets.length || task.audioAsset
           ? "images-added"
           : "created";
-  task.updatedAt = new Date().toISOString();
-  return saveWorkspace(state);
+  task.updatedAt = updatedAt;
 }
 
 /** 读取并验证渲染作业上下文，确保歌曲资料与风格仍有效。 */
@@ -2584,21 +2662,6 @@ export const saveGeneratedImage = (
 ) =>
   serializeMutation(() =>
     saveGeneratedImageUnsafe(name, bytes, assetKey, prompt),
-  );
-/** 复制已导出的视频到全局资源库。 */
-export const saveRenderedVideo = (
-  sourcePath: string,
-  name: string,
-  tags: string[],
-) => serializeMutation(() => saveRenderedVideoUnsafe(sourcePath, name, tags));
-export const saveRenderedVideoWithResource = (
-  sourcePath: string,
-  name: string,
-  tags: string[],
-  prompt?: string,
-) =>
-  serializeMutation(() =>
-    saveRenderedVideoResultUnsafe(sourcePath, name, tags, prompt),
   );
 /** 删除资源库中的图片或视频。 */
 export const removeResource = (resourceId: string) =>
@@ -2918,27 +2981,13 @@ export const createApprovedPromptPlanJob = (
 /** 更新提示词视频作业。 */
 export const updatePromptVideoJob = (
   jobId: string,
-  update: {
-    status?: PromptVideoJob["status"];
-    progress?: number;
-    outputPath?: string;
-    resourceId?: string;
-    error?: string;
-    visualSpec?: unknown;
-    planner?: string;
-  },
+  update: Parameters<typeof updatePromptVideoJobUnsafe>[1],
 ) => serializeMutation(() => updatePromptVideoJobUnsafe(jobId, update));
-/** 写入渲染作业状态、进度和输出信息。 */
+/** 写入渲染作业状态和进度。 */
 export const updateRenderJob = (
   taskId: string,
   jobId: string,
-  update: {
-    status: RenderJob["status"];
-    progress?: number;
-    outputPath?: string;
-    error?: string;
-    log?: string;
-  },
+  update: Parameters<typeof updateRenderJobUnsafe>[2],
 ) => serializeMutation(() => updateRenderJobUnsafe(taskId, jobId, update));
 /** 更新识谱等歌曲级操作的运行状态。 */
 export const setSongTaskStatus = (taskId: string, status: SongTask["status"]) =>

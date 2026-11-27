@@ -213,7 +213,7 @@ export const elementParamSchemas = {
     .object({
       mode: z.enum(["bars", "waveform", "radial"]),
       visual_style: z
-        .enum(["satin", "glass", "capsule", "line", "dots"])
+      .enum(["satin", "capsule", "line", "dots"])
         .default("satin"),
       layout: z.enum(["center", "bottom", "mirror"]).default("mirror"),
       bar_count: z.number().int().min(8).max(64),
@@ -316,18 +316,5 @@ export function validateElementParams(
   type: RegisteredElementType,
   params: unknown,
 ) {
-  if (
-    type === "audio_visualizer" &&
-    params &&
-    typeof params === "object" &&
-    !Array.isArray(params)
-  ) {
-    const {
-      texture: _legacyTexture,
-      depth: _legacyDepth,
-      ...currentParams
-    } = params as Record<string, unknown>;
-    return elementParamSchemas[type].safeParse(currentParams);
-  }
   return elementParamSchemas[type].safeParse(params);
 }

@@ -48,7 +48,6 @@ export function LoopBackground({
         spec.fps,
         spec.loop.loop_frames,
         audiomap,
-        timing?.version === 1,
       ),
     [spec, audiomap, timing],
   );

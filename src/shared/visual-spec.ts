@@ -193,8 +193,7 @@ export interface AudioMapSection {
 export interface AudioMap {
   source: "audio" | "score-reference";
   duration_seconds: number;
-  /** Absence identifies an analysis saved by the previous grid generator. */
-  beat_status?: "unknown" | "tracked" | "regular";
+  beat_status: "unknown" | "tracked" | "regular";
   bpm: number | null;
   bpm_confidence: number | null;
   beats: number[];
@@ -221,7 +220,7 @@ export const audioMapSchema = z
       .number()
       .positive()
       .max(24 * 60 * 60),
-    beat_status: z.enum(["unknown", "tracked", "regular"]).optional(),
+    beat_status: z.enum(["unknown", "tracked", "regular"]),
     bpm: tempoBpmSchema.nullable(),
     bpm_confidence: z.number().min(0).max(1).nullable(),
     beats: z.array(z.number().nonnegative()).max(200_000),

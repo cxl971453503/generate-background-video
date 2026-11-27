@@ -7,6 +7,7 @@ import type {
   ImageProviderConfigInput,
   ImageProviderSettings,
   RecognitionReview,
+  RenderRecoveryIssue,
   ResourceImportResult,
   ScoreImportResult,
   SongProfile,
@@ -175,6 +176,12 @@ declare global {
         useConfiguredModel: boolean,
       ) => Promise<WorkspaceState>;
       cancelPromptVideo: (jobId: string) => Promise<WorkspaceState>;
+      showPromptVideoOutput: (jobId: string) => Promise<void>;
+      getRenderRecoveryIssues: () => Promise<RenderRecoveryIssue[]>;
+      retryRenderRecovery: (jobId: string | null) => Promise<void>;
+      onRenderRecoveryChanged: (
+        callback: (issues: RenderRecoveryIssue[]) => void,
+      ) => () => void;
       openRemotionDocs: (docsPath: string) => Promise<void>;
       onWorkspaceChanged: (
         callback: (state: WorkspaceState) => void,

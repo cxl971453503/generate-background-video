@@ -56,6 +56,8 @@ export interface ResourceAsset {
   durationSeconds?: number;
   relativePath: string;
   source: "imported" | "generated" | "rendered";
+  sourceJobId?: string;
+  sha256?: string;
   assetKey?: string;
   prompt?: string;
   promptFingerprint?: string;
@@ -244,7 +246,19 @@ export type RenderJobStatus =
   | "failed"
   | "cancelled";
 
-export interface RenderJob {
+interface RenderExportFields {
+  exportParent?: string;
+  outputPath?: string;
+  resourceId?: string;
+  libraryStatus?: "saved" | "skipped_size_limit";
+}
+
+export interface RenderRecoveryIssue {
+  jobId: string | null;
+  message: string;
+}
+
+export interface RenderJob extends RenderExportFields {
   id: string;
   songTaskId: string;
   styleOptionId: string;
@@ -271,7 +285,6 @@ export interface RenderJob {
   durationSeconds: number;
   status: RenderJobStatus;
   progress: number;
-  outputPath?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -294,7 +307,7 @@ export type PromptVideoJobStatus =
   | "cancelled";
 
 /** 独立提示词视频生成页创建的单次本地渲染作业。 */
-export interface PromptVideoJob {
+export interface PromptVideoJob extends RenderExportFields {
   id: string;
   prompt: string;
   durationSeconds: number;
@@ -307,8 +320,6 @@ export interface PromptVideoJob {
   assetResourceIds?: Record<string, string>;
   status: PromptVideoJobStatus;
   progress: number;
-  outputPath?: string;
-  resourceId?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;

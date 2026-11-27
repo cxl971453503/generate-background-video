@@ -42,6 +42,7 @@ import type {
   ImageProviderKind,
   PromptVideoJob,
   RecognitionReview,
+  RenderRecoveryIssue,
   SongProfile,
   SongTask,
   StyleRecommendationReview,
@@ -1496,6 +1497,12 @@ function PromptVideoPage({
                     </button>
                   )}
                 </>
+              ) : selectedJob?.status === "completed" && !selectedResource ? (
+                <strong>
+                  {selectedJob.libraryStatus === "skipped_size_limit"
+                    ? "已导出，文件超过 300 MiB，成片可从文件夹打开"
+                    : "已导出，可打开文件夹查看成片"}
+                </strong>
               ) : (
                 <>
                   <Sparkles size={24} />
@@ -1505,8 +1512,32 @@ function PromptVideoPage({
               )}
             </div>
           )}
-          {selectedJob?.status === "completed" && !previewUrl && (
-            <div className="prompt-preview-loading">正在读取本地视频预览…</div>
+          {selectedJob?.status === "completed" &&
+            selectedResource &&
+            !previewUrl && (
+              <div className="prompt-preview-loading">
+                正在读取本地视频预览…
+              </div>
+            )}
+          {selectedJob?.status === "completed" && selectedJob.outputPath && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() =>
+                void window.songApp
+                  .showPromptVideoOutput(selectedJob.id)
+                  .catch((error: unknown) =>
+                    onError(
+                      error instanceof Error
+                        ? error.message
+                        : "无法打开导出文件",
+                    ),
+                  )
+              }
+            >
+              <FolderOpen size={14} />
+              打开文件夹
+            </button>
           )}
         </section>
       </div>
@@ -1608,7 +1639,46 @@ export function App() {
   const [deleteMedia, setDeleteMedia] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [renderRecoveryIssues, setRenderRecoveryIssues] = useState<
+    RenderRecoveryIssue[]
+  >([]);
+  const [retryingRecovery, setRetryingRecovery] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let receivedUpdate = false;
+    let mounted = true;
+    const unsubscribe = window.songApp.onRenderRecoveryChanged((issues) => {
+      receivedUpdate = true;
+      setRenderRecoveryIssues(issues);
+    });
+    void window.songApp
+      .getRenderRecoveryIssues()
+      .then((issues) => {
+        if (mounted && !receivedUpdate) setRenderRecoveryIssues(issues);
+      })
+      .catch((error: unknown) => {
+        if (mounted)
+          setError(
+            error instanceof Error ? error.message : "读取视频恢复状态失败",
+          );
+      });
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
+
+  async function retryExportRecovery(jobId: string | null) {
+    setRetryingRecovery(true);
+    try {
+      await window.songApp.retryRenderRecovery(jobId);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "重试视频恢复失败");
+    } finally {
+      setRetryingRecovery(false);
+    }
+  }
 
   useEffect(() => {
     const unsubscribe = window.songApp.onWorkspaceChanged((state) =>
@@ -2060,6 +2130,23 @@ export function App() {
             </button>
           </div>
         )}
+        {renderRecoveryIssues.map(({ jobId, message }) => (
+          <div
+            className="style-planning-error"
+            role="alert"
+            key={jobId ?? "startup"}
+          >
+            <span>{message}</span>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={retryingRecovery}
+              onClick={() => void retryExportRecovery(jobId)}
+            >
+              重试恢复
+            </button>
+          </div>
+        ))}
 
         {activePage === "prompt" ? (
           <PromptVideoPage
@@ -3325,11 +3412,6 @@ function SongTaskPanel({
                 <span className="upload-button">选择文件或拖放</span>
               </button>
             )}
-            {task.scoreAssets.length > 1 && (
-              <p className="export-block-note">
-                此任务保存着旧版多页简谱。识谱前请删除多余图片并保留一张。
-              </p>
-            )}
             {task.scoreAssets.length > 0 && (
               <div className="score-gallery">
                 {task.scoreAssets.map((asset, index) => (
@@ -4313,6 +4395,8 @@ function SongTaskPanel({
                           {job.visualSpec?.resolution.height ?? 1080} ·{" "}
                           {job.visualSpec?.fps ?? 30} fps ·{" "}
                           {job.durationSeconds} 秒
+                          {job.libraryStatus === "skipped_size_limit" &&
+                            " · 超过 300 MiB，未加入资源库"}
                         </small>
                       )}
                       {(job.status === "planning" ||
@@ -4647,7 +4731,7 @@ function SongTaskPanel({
               </button>
             </div>
             <p className="confirmation-copy">
-              图片会从这个歌曲任务中移除。旧版任务如果还有其他图片，可以逐张删除；歌曲资料和风格会在图片变更后重新确认。
+              图片会从这个歌曲任务中移除；歌曲资料和风格会在图片变更后重新确认。
             </p>
             <div className="modal-footer">
               <button

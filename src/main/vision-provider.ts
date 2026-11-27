@@ -1132,7 +1132,7 @@ export async function recommendSongStyles(taskId: string, token: string) {
   );
   const audiomap = consent.audiomap;
   const audiomapSummary = {
-    beat_status: audiomap.beat_status ?? "legacy-grid",
+    beat_status: audiomap.beat_status,
     summary_for_llm: audiomap.summary_for_llm,
     sections: audiomap.sections,
   };
@@ -1318,7 +1318,7 @@ export async function recommendSongStyles(taskId: string, token: string) {
     "你是音乐背景视频视觉规格生成器。只输出 JSON，不要 Markdown、解释或 Remotion/React 代码。",
     `每个 visual_spec 必须符合此 JSON Schema：${JSON.stringify(z.toJSONSchema(visualSpecSchema))}`,
     "必须从 capability_catalog 选择元素和运动模式；每个方案 1–8 个元素，媒体元素最多 3 个。背景画面绝不绘制文字、字母、数字、曲名、歌词、字幕、Logo、水印、UI；歌曲文字仅供理解语义。composition_id 必须为 LoopBackground；duration_seconds、fps 和 resolution 必须符合渲染选项；loop.loop_frames 优先使用推荐循环秒数 × fps，时长不足时使用可被 fps 整除的整数帧。seamless_required 时只用 loop-safe pattern。段落覆盖只能使用 audiomap.sections 中已有 id。",
-    "当 audiomap.source=audio 且歌曲需要直接表现节奏时，可使用 audio_visualizer，并选择 audio_reactive；它会读取本机分析得到的能量曲线、16 段频谱、BPM 与起音，不能臆造未提供的录音细节。audio_visualizer 除颜色外还要合理选择 visual_style（satin、capsule、line、dots；glass 仅为旧方案兼容）、layout（center、bottom、mirror）、glow、amplitude 和 smoothing。质感优先靠色调层次：根据背景亮度提升信号色对比，用连贯的多段渐变、柔和且克制的环境辉光来表现频谱；避免颗粒噪声、白色高光描边、黑色假阴影、金属/玻璃拟物、过亮霓虹和过密频谱。音频可视化默认不要叠加 noise_overlay，只有用户明确要求胶片颗粒时才添加。",
+    "当 audiomap.source=audio 且歌曲需要直接表现节奏时，可使用 audio_visualizer，并选择 audio_reactive；它会读取本机分析得到的能量曲线、16 段频谱、BPM 与起音，不能臆造未提供的录音细节。audio_visualizer 除颜色外还要合理选择 visual_style（satin、capsule、line、dots）、layout（center、bottom、mirror）、glow、amplitude 和 smoothing。质感优先靠色调层次：根据背景亮度提升信号色对比，用连贯的多段渐变、柔和且克制的环境辉光来表现频谱；避免颗粒噪声、白色高光描边、黑色假阴影、金属/玻璃拟物、过亮霓虹和过密频谱。音频可视化默认不要叠加 noise_overlay，只有用户明确要求胶片颗粒时才添加。",
     "当歌曲语义需要具体场景、人物、建筑或自然景观时，优先使用 image_asset 或 video_asset；每个媒体元素的 params.asset_key 必须在 planned_assets 中声明，planned_assets 必须填写 kind、具体无文字画面的 prompt、description 和至少一个 search_terms。已有资源会按 asset_key 或 search_terms 复用；缺失 image 会在渲染前调用用户配置的图片生成服务，缺失 video 必须由用户先导入资源库。不要为了抽象效果强行生成媒体素材。",
     `渲染选项：${JSON.stringify(renderOptions)}`,
     `emotion_profile：${JSON.stringify(emotionProfile)}`,
