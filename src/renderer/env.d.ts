@@ -16,6 +16,7 @@ import type {
   WorkspaceState,
 } from "../shared/domain";
 import type { AudioMap } from "../shared/visual-spec";
+import type { ScoreRhythm } from "../shared/score-rhythm";
 import type {
   RenderPlan,
   VisualContentPlan,
@@ -106,6 +107,7 @@ declare global {
         profile: SongProfile,
         confirmed: boolean,
       ) => Promise<WorkspaceState>;
+      saveScoreRhythm: (taskId: string, rhythm: ScoreRhythm) => Promise<WorkspaceState>;
       recommendSongStyles: (
         taskId: string,
         token: string,

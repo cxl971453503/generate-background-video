@@ -23,6 +23,7 @@ import {
   renameSongTask,
   selectSongTask,
   saveSongProfile,
+  saveScoreRhythm,
   saveAudioMap,
   removeAudioAsset,
   setSongTaskStatus,
@@ -532,6 +533,14 @@ app.whenReady().then(async () => {
       return publishWorkspace(
         await saveSongProfile(taskId, profile as SongProfile, confirmed),
       );
+    },
+  );
+  handleRendererRequest(
+    "task:save-score-rhythm",
+    async (taskId: unknown, rhythm: unknown) => {
+      if (typeof taskId !== "string" || !rhythm || typeof rhythm !== "object")
+        throw new Error("简谱节奏参数无效");
+      return publishWorkspace(await saveScoreRhythm(taskId, rhythm));
     },
   );
   // 风格推荐与选择只接受当前歌曲任务的风格 ID。

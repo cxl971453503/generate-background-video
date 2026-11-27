@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { analyzeAudioInWorker } from "./audio-analysis";
+import { analyzeAudioInWorker } from "./local-audio";
 import {
   AudioLines,
   ArrowDown,
@@ -51,6 +51,15 @@ import type {
   ResourceAsset,
 } from "../shared/domain";
 import type { AudioMap } from "../shared/visual-spec";
+import { scoreRhythmSchema } from "../shared/score-rhythm";
+import type { ScoreRhythm } from "../shared/score-rhythm";
+import {
+  MIN_TEMPO_BPM,
+  MAX_TEMPO_BPM,
+  tempoUnitLabels,
+  tempoUnits,
+  tempoUnitSchema,
+} from "../shared/song-rhythm";
 import type { SongVisualContentDrafts } from "../shared/content-planning";
 import { capabilityCatalog } from "../video/lib/registry";
 import type { RegisteredElementType } from "../video/lib/registry";
@@ -748,8 +757,8 @@ function AudioAnalysisPanel({ audiomap }: { audiomap: AudioMap }) {
       </div>
       <div className="audio-analysis-metrics">
         <div>
-          <strong>{audiomap.bpm}</strong>
-          <span>BPM 估计</span>
+          <strong>{audioTempoLabel(audiomap)}</strong>
+          <span>节拍分析</span>
         </div>
         <div>
           <strong>{audiomap.duration_seconds.toFixed(1)} 秒</strong>
@@ -762,7 +771,7 @@ function AudioAnalysisPanel({ audiomap }: { audiomap: AudioMap }) {
           <span>循环建议</span>
         </div>
         <div>
-          <strong>{audiomap.beats.length}</strong>
+          <strong>{audiomap.beat_status ? audiomap.beats.length : "—"}</strong>
           <span>节拍点</span>
         </div>
       </div>
@@ -788,8 +797,10 @@ function AudioAnalysisPanel({ audiomap }: { audiomap: AudioMap }) {
         </div>
       </div>
       <small className="audio-analysis-confidence">
-        BPM 估计置信度 {Math.round(audiomap.bpm_confidence * 100)}% · 起音点{" "}
-        {audiomap.onsets.length} · 频谱{" "}
+        {audiomap.beat_status && audiomap.bpm_confidence !== null
+          ? `BPM 估计置信度 ${Math.round(audiomap.bpm_confidence * 100)}% · `
+          : ""}
+        起音点 {audiomap.onsets.length} · 频谱{" "}
         {audiomap.spectrum_curve?.[0]?.bands.length ?? 0} 段
       </small>
     </section>
@@ -797,13 +808,20 @@ function AudioAnalysisPanel({ audiomap }: { audiomap: AudioMap }) {
 }
 
 /** Keep detailed beat and energy metrics available without crowding the song form. */
+function audioTempoLabel(audiomap: AudioMap) {
+  if (!audiomap.beat_status) return "节拍待重新分析";
+  if (audiomap.bpm !== null) return `${audiomap.bpm} BPM`;
+  return audiomap.beat_status === "tracked" ? "已追踪局部节拍" : "节拍未知";
+}
+
 function AudioAnalysisDisclosure({ audiomap }: { audiomap: AudioMap }) {
   return (
     <details className="audio-analysis-disclosure">
       <summary>
         <span>查看本地音频分析</span>
         <span className="audio-analysis-disclosure-meta">
-          {audiomap.bpm} BPM · {audiomap.beats.length} 个节拍 · 建议循环{" "}
+          {audioTempoLabel(audiomap)} ·{" "}
+          {audiomap.beat_status ? audiomap.beats.length : 0} 个节拍 · 建议循环{" "}
           {audiomap.summary_for_llm.recommended_loop_seconds} 秒
         </span>
         <ChevronDown size={15} aria-hidden="true" />
@@ -2407,10 +2425,14 @@ function SongTaskPanel({
     return task.renderDurationSeconds ?? DEFAULT_RENDER_DURATION_SECONDS;
   });
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null);
+  const [previewRegion, setPreviewRegion] = useState<[number, number, number, number] | null>(null);
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [assetToRemove, setAssetToRemove] = useState<string | null>(null);
   const [assetBusy, setAssetBusy] = useState(false);
+  const [scoreRhythmDraft, setScoreRhythmDraft] = useState("");
+  const [scoreRhythmError, setScoreRhythmError] = useState<string | null>(null);
+  const [scoreRhythmSaving, setScoreRhythmSaving] = useState(false);
 
   const renderImagePlans = (renderConfirmation ?? []).flatMap((styleId) => {
     const style = task.styleOptions.find((item) => item.id === styleId);
@@ -2433,6 +2455,13 @@ function SongTaskPanel({
     renderImagePlans.length > 0 && configuredRenderImageProviders.length > 0;
 
   const profileFingerprint = JSON.stringify(task.profile);
+  const scoreRhythmSnapshot = JSON.stringify(
+    task.scoreRhythm ?? { version: 1, measures: [] },
+    null,
+    2,
+  );
+  const scoreRhythmDisabled =
+    scoreRhythmSaving || task.status === "rendering" || task.status === "recognizing";
   const scoreAssetFingerprint = task.scoreAssets
     .map((asset) => asset.id)
     .join("|");
@@ -2445,6 +2474,62 @@ function SongTaskPanel({
     );
     setProfileCollapsed(Boolean(task.profile && task.profileConfirmed));
   }, [task.id, profileFingerprint, task.profileConfirmed]);
+
+  useEffect(() => {
+    setScoreRhythmDraft(scoreRhythmSnapshot);
+    setScoreRhythmError(null);
+  }, [task.id, scoreRhythmSnapshot]);
+
+  async function saveRhythm(input: unknown) {
+    const result = scoreRhythmSchema.safeParse(input);
+    if (!result.success) {
+      setScoreRhythmError(result.error.issues.map(({ path, message }) =>
+        `${path.join(".") || "简谱节奏"} · ${message}`,
+      ).join("；"));
+      return;
+    }
+    setScoreRhythmError(null);
+    setScoreRhythmSaving(true);
+    try {
+      onState(await window.songApp.saveScoreRhythm(task.id, result.data));
+    } catch (cause) {
+      setScoreRhythmError(cause instanceof Error ? cause.message : "节奏保存失败");
+    } finally {
+      setScoreRhythmSaving(false);
+    }
+  }
+
+  function addScoreMeasure() {
+    try {
+      const draft = scoreRhythmSchema.parse(JSON.parse(scoreRhythmDraft));
+      const prior = draft.measures.at(-1);
+      const measure: ScoreRhythm["measures"][number] = {
+        id: crypto.randomUUID(),
+        label: String(draft.measures.length + 1),
+        timeSignature: prior?.timeSignature ?? profileDraft.timeSignature.value,
+        tempoBpm: prior?.tempoBpm ?? profileDraft.tempoBpm.value,
+        tempoUnit: prior?.tempoUnit ?? profileDraft.tempoUnit?.value ?? null,
+        pickup: false,
+        repeatStart: false,
+        repeatEnd: false,
+        ending: null,
+        events: [],
+        source: prior?.source ?? {
+          assetId: task.scoreAssets[0]!.id,
+          page: 1,
+          region: [0, 0, 1, 1],
+        },
+        confirmed: false,
+      };
+      setScoreRhythmError(null);
+      setScoreRhythmDraft(JSON.stringify({
+        ...draft,
+        measures: [...draft.measures, measure],
+      }, null, 2));
+    } catch {
+      setScoreRhythmError("请先修正编辑器中现有的小节数据");
+    }
+  }
 
   useEffect(() => {
     setStyleReview(null);
@@ -2483,7 +2568,7 @@ function SongTaskPanel({
   /** 更新字段草稿；内容改变后撤销该字段原有的确认。 */
   function updateProfileField<K extends keyof SongProfile>(
     key: K,
-    value: SongProfile[K]["value"],
+    value: NonNullable<SongProfile[K]>["value"],
   ) {
     setProfileDraft((current) => ({
       ...current,
@@ -2491,8 +2576,11 @@ function SongTaskPanel({
         ...current[key],
         value,
         source: "user",
+        confidence: value === null || value === "" ? "unknown" : "high",
         editedByUser: true,
         confirmed: false,
+        recognitionIssue: undefined,
+        reviewedByUser: undefined,
       },
     }));
   }
@@ -2504,7 +2592,14 @@ function SongTaskPanel({
   ) {
     setProfileDraft((current) => ({
       ...current,
-      [key]: { ...current[key], confirmed },
+      [key]: {
+        ...current[key],
+        confirmed,
+        ...(confirmed &&
+        (key === "tempoBpm" || key === "timeSignature" || key === "tempoUnit")
+          ? { reviewedByUser: true as const }
+          : {}),
+      },
     }));
   }
 
@@ -2738,7 +2833,10 @@ function SongTaskPanel({
     setStylePlanningError(null);
     try {
       let audiomap = task.audiomap;
-      if (task.audioAsset && (!audiomap || audiomap.source !== "audio")) {
+      if (
+        task.audioAsset &&
+        (audiomap?.source !== "audio" || !audiomap.beat_status)
+      ) {
         const audioUrl = await window.songApp.getAudioUrl(
           task.id,
           task.audioAsset.id,
@@ -3170,7 +3268,7 @@ function SongTaskPanel({
                 <strong>歌曲音频（可选，优先用于音乐骨架分析）</strong>
                 <span>
                   {task.audioAsset
-                    ? `${task.audioAsset.name} · ${(task.audioAsset.size / 1024 / 1024).toFixed(1)} MB${task.audiomap ? ` · ${task.audiomap.bpm} BPM · ${task.audiomap.duration_seconds.toFixed(1)} 秒` : " · 待分析"}`
+                    ? `${task.audioAsset.name} · ${(task.audioAsset.size / 1024 / 1024).toFixed(1)} MB${task.audiomap ? ` · ${audioTempoLabel(task.audiomap)} · ${task.audiomap.duration_seconds.toFixed(1)} 秒` : " · 待分析"}`
                     : "支持 MP3、WAV、M4A、FLAC、OGG，最大 50 MB"}
                 </span>
                 {task.audioAsset && task.audiomap && (
@@ -3368,6 +3466,11 @@ function SongTaskPanel({
                 ))}
               </div>
             )}
+            {profileCollapsed && task.scoreRhythm?.measures.some((measure) => !measure.confirmed) && (
+              <p className="score-rhythm-pending" role="status">
+                简谱有 {task.scoreRhythm.measures.filter((measure) => !measure.confirmed).length} 个小节待复核。展开歌曲信息可查看谱面定位并完成校对。
+              </p>
+            )}
             {!profileCollapsed && (
               <>
                 <div className="audio-source-card">
@@ -3375,7 +3478,7 @@ function SongTaskPanel({
                     <strong>歌曲音频（可选，优先用于音乐骨架分析）</strong>
                     <span>
                       {task.audioAsset
-                        ? `${task.audioAsset.name} · ${(task.audioAsset.size / 1024 / 1024).toFixed(1)} MB${task.audiomap ? ` · ${task.audiomap.bpm} BPM · ${task.audiomap.duration_seconds.toFixed(1)} 秒` : " · 待分析"}`
+                        ? `${task.audioAsset.name} · ${(task.audioAsset.size / 1024 / 1024).toFixed(1)} MB${task.audiomap ? ` · ${audioTempoLabel(task.audiomap)} · ${task.audiomap.duration_seconds.toFixed(1)} 秒` : " · 待分析"}`
                         : "支持 MP3、WAV、M4A、FLAC、OGG，最大 50 MB"}
                     </span>
                     {task.audioAsset && task.audiomap && (
@@ -3469,6 +3572,80 @@ function SongTaskPanel({
                 </div>
               </div>
             )}
+            {!profileCollapsed && task.scoreAssets.length > 0 && (
+              <section className="score-rhythm-review">
+                <h3>逐小节节奏复核</h3>
+                <p>
+                  {task.scoreRhythm?.measures.length
+                    ? `已复核 ${task.scoreRhythm.measures.filter(({ confirmed }) => confirmed).length} / ${task.scoreRhythm.measures.length} 小节。全部复核后，简谱节拍可用于无录音的内容规划。`
+                    : "尚无结构化小节候选。识谱模型未能可靠输出时，可在下方补录。来源区域使用 0–1 归一化坐标。"}
+                </p>
+                {task.scoreRhythm?.measures.map((measure, index) => {
+                  const source = measure.source;
+                  const sourceAsset = task.scoreAssets.find((asset) => asset.id === source.assetId);
+                  return (
+                    <div key={measure.id}>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => {
+                        if (sourceAsset) {
+                          setPreviewRegion(source.region);
+                          setPreviewAssetId(sourceAsset.id);
+                        }
+                      }}
+                    >
+                      第 {index + 1} 小节 · 第 {source.page} 页 · 查看谱面
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={scoreRhythmDisabled || scoreRhythmDraft !== scoreRhythmSnapshot}
+                      onClick={() => {
+                        const rhythm = task.scoreRhythm!;
+                        void saveRhythm({
+                          ...rhythm,
+                          measures: rhythm.measures.map((item) =>
+                            item.id === measure.id ? { ...item, confirmed: !item.confirmed } : item,
+                          ),
+                        });
+                      }}
+                    >
+                      {measure.confirmed ? "撤销复核" : "确认小节"}
+                    </button>
+                    </div>
+                  );
+                })}
+                <textarea
+                  aria-label="结构化简谱节奏 JSON"
+                  className="score-rhythm-editor"
+                  value={scoreRhythmDraft}
+                  onChange={(event) => setScoreRhythmDraft(event.target.value)}
+                  disabled={scoreRhythmDisabled}
+                  spellCheck={false}
+                />
+                {scoreRhythmError && <p role="alert">{scoreRhythmError}</p>}
+                <div>
+                <button className="secondary-button" type="button" onClick={addScoreMeasure} disabled={scoreRhythmDisabled}>
+                  添加小节
+                </button>
+                <button
+                  className="primary-button"
+                  type="button"
+                  disabled={scoreRhythmDisabled || scoreRhythmDraft === scoreRhythmSnapshot}
+                  onClick={() => {
+                    try {
+                      void saveRhythm(JSON.parse(scoreRhythmDraft));
+                    } catch (cause) {
+                      setScoreRhythmError(cause instanceof Error ? cause.message : "JSON 格式无效");
+                    }
+                  }}
+                >
+                  保存节奏
+                </button>
+                </div>
+              </section>
+            )}
             {!profileCollapsed && !task.scoreAssets.length && (
               <div className="profile-no-score">
                 <span>没有简谱图片；可通过歌曲音频和手动歌曲资料继续。</span>
@@ -3487,6 +3664,7 @@ function SongTaskPanel({
                   value={profileDraft.songTitle.value ?? ""}
                   source={profileDraft.songTitle.source}
                   confidence={profileDraft.songTitle.confidence}
+                  recognitionIssue={profileDraft.songTitle.recognitionIssue}
                   confirmed={profileDraft.songTitle.confirmed}
                   needsFocusedReview={profileFieldNeedsFocusedReview(
                     profileDraft.songTitle,
@@ -3504,6 +3682,7 @@ function SongTaskPanel({
                   value={profileDraft.lyrics.value ?? ""}
                   source={profileDraft.lyrics.source}
                   confidence={profileDraft.lyrics.confidence}
+                  recognitionIssue={profileDraft.lyrics.recognitionIssue}
                   confirmed={profileDraft.lyrics.confirmed}
                   needsFocusedReview={profileFieldNeedsFocusedReview(
                     profileDraft.lyrics,
@@ -3520,6 +3699,7 @@ function SongTaskPanel({
                     value={profileDraft.tempoBpm.value?.toString() ?? ""}
                     source={profileDraft.tempoBpm.source}
                     confidence={profileDraft.tempoBpm.confidence}
+                    recognitionIssue={profileDraft.tempoBpm.recognitionIssue}
                     confirmed={profileDraft.tempoBpm.confirmed}
                     needsFocusedReview={profileFieldNeedsFocusedReview(
                       profileDraft.tempoBpm,
@@ -3542,6 +3722,9 @@ function SongTaskPanel({
                     value={profileDraft.timeSignature.value ?? ""}
                     source={profileDraft.timeSignature.source}
                     confidence={profileDraft.timeSignature.confidence}
+                    recognitionIssue={
+                      profileDraft.timeSignature.recognitionIssue
+                    }
                     confirmed={profileDraft.timeSignature.confirmed}
                     needsFocusedReview={profileFieldNeedsFocusedReview(
                       profileDraft.timeSignature,
@@ -3551,15 +3734,46 @@ function SongTaskPanel({
                       task.status === "recognizing"
                     }
                     onConfirm={(v) => confirmProfileField("timeSignature", v)}
-                    onChange={(v) => updateProfileField("timeSignature", v)}
+                    onChange={(v) =>
+                      updateProfileField("timeSignature", v.trim() ? v : null)
+                    }
                   />
                 </div>
+                <ProfileField
+                  label="速度单位"
+                  value={profileDraft.tempoUnit?.value ?? ""}
+                  source={profileDraft.tempoUnit?.source ?? "unknown"}
+                  confidence={profileDraft.tempoUnit?.confidence ?? "unknown"}
+                  recognitionIssue={profileDraft.tempoUnit?.recognitionIssue}
+                  confirmed={profileDraft.tempoUnit?.confirmed ?? false}
+                  needsFocusedReview={Boolean(
+                    profileDraft.tempoUnit &&
+                    profileFieldNeedsFocusedReview(profileDraft.tempoUnit),
+                  )}
+                  disabled={
+                    task.status === "rendering" || task.status === "recognizing"
+                  }
+                  onConfirm={(value) => confirmProfileField("tempoUnit", value)}
+                  onChange={(value) =>
+                    updateProfileField(
+                      "tempoUnit",
+                      value === "" ? null : tempoUnitSchema.parse(value),
+                    )
+                  }
+                  choices={tempoUnits.map((value) => ({
+                    value,
+                    label: tempoUnitLabels[value],
+                  }))}
+                />
                 <div className="profile-inline">
                   <ProfileField
                     label="调号 / 调性"
                     value={profileDraft.keySignature.value ?? ""}
                     source={profileDraft.keySignature.source}
                     confidence={profileDraft.keySignature.confidence}
+                    recognitionIssue={
+                      profileDraft.keySignature.recognitionIssue
+                    }
                     confirmed={profileDraft.keySignature.confirmed}
                     needsFocusedReview={profileFieldNeedsFocusedReview(
                       profileDraft.keySignature,
@@ -3576,6 +3790,7 @@ function SongTaskPanel({
                     value={profileDraft.mood.value ?? ""}
                     source={profileDraft.mood.source}
                     confidence={profileDraft.mood.confidence}
+                    recognitionIssue={profileDraft.mood.recognitionIssue}
                     confirmed={profileDraft.mood.confirmed}
                     needsFocusedReview={profileFieldNeedsFocusedReview(
                       profileDraft.mood,
@@ -3595,6 +3810,7 @@ function SongTaskPanel({
                   value={profileDraft.notesSummary.value ?? ""}
                   source={profileDraft.notesSummary.source}
                   confidence={profileDraft.notesSummary.confidence}
+                  recognitionIssue={profileDraft.notesSummary.recognitionIssue}
                   confirmed={profileDraft.notesSummary.confirmed}
                   needsFocusedReview={profileFieldNeedsFocusedReview(
                     profileDraft.notesSummary,
@@ -4456,7 +4672,10 @@ function SongTaskPanel({
         <div
           className="modal-backdrop score-preview-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setPreviewAssetId(null);
+            if (event.target === event.currentTarget) {
+              setPreviewAssetId(null);
+              setPreviewRegion(null);
+            }
           }}
         >
           <div className="score-preview-modal">
@@ -4467,13 +4686,29 @@ function SongTaskPanel({
               </strong>
               <button
                 className="icon-button"
-                onClick={() => setPreviewAssetId(null)}
+                onClick={() => {
+                  setPreviewAssetId(null);
+                  setPreviewRegion(null);
+                }}
                 aria-label="关闭图片预览"
               >
                 <X size={17} />
               </button>
             </div>
-            <img src={previews[previewAssetId]} alt="简谱放大预览" />
+            <div className="score-preview-image-wrap">
+              <img src={previews[previewAssetId]} alt="简谱放大预览" />
+              {previewRegion && (
+                <span
+                  className="score-preview-region"
+                  style={{
+                    left: `${previewRegion[0] * 100}%`,
+                    top: `${previewRegion[1] * 100}%`,
+                    width: `${(previewRegion[2] - previewRegion[0]) * 100}%`,
+                    height: `${(previewRegion[3] - previewRegion[1]) * 100}%`,
+                  }}
+                />
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -4664,6 +4899,7 @@ function ProfileField({
   value,
   source,
   confidence,
+  recognitionIssue,
   confirmed,
   needsFocusedReview,
   onConfirm,
@@ -4671,12 +4907,14 @@ function ProfileField({
   multiline = false,
   multilineSize,
   numeric = false,
+  choices,
   disabled = false,
 }: {
   label: string;
   value: string;
   source: string;
   confidence: string;
+  recognitionIssue?: string;
   confirmed: boolean;
   needsFocusedReview: boolean;
   onConfirm: (confirmed: boolean) => void;
@@ -4684,6 +4922,7 @@ function ProfileField({
   multiline?: boolean;
   multilineSize?: "lyrics" | "summary";
   numeric?: boolean;
+  choices?: ReadonlyArray<{ value: string; label: string }>;
   disabled?: boolean;
 }) {
   const labelBySource: Record<string, string> = {
@@ -4694,13 +4933,15 @@ function ProfileField({
   };
   const isUnknown = value.trim().length === 0;
   const confidenceLabel =
-    confidence === "unknown"
-      ? "未识别"
-      : confidence === "high"
-        ? "高置信"
-        : confidence === "medium"
-          ? "中置信"
-          : "低置信";
+    recognitionIssue && !confirmed
+      ? "需修正"
+      : confidence === "unknown"
+        ? "未识别"
+        : confidence === "high"
+          ? "高置信"
+          : confidence === "medium"
+            ? "中置信"
+            : "低置信";
   const reviewStatus = needsFocusedReview
     ? confirmed
       ? isUnknown
@@ -4730,7 +4971,23 @@ function ProfileField({
           {labelBySource[source] ?? "未知"} · {confidenceLabel} · {reviewStatus}
         </small>
       </span>
-      {multiline ? (
+      {recognitionIssue && !confirmed && (
+        <small role="status">{recognitionIssue}</small>
+      )}
+      {choices ? (
+        <select
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          disabled={disabled}
+        >
+          <option value="">未知</option>
+          {choices.map((choice) => (
+            <option key={choice.value} value={choice.value}>
+              {choice.label}
+            </option>
+          ))}
+        </select>
+      ) : multiline ? (
         <textarea
           className={
             multilineSize
@@ -4747,8 +5004,9 @@ function ProfileField({
       ) : (
         <input
           type={numeric ? "number" : "text"}
-          min={numeric ? 1 : undefined}
-          max={numeric ? 400 : undefined}
+          min={numeric ? MIN_TEMPO_BPM : undefined}
+          max={numeric ? MAX_TEMPO_BPM : undefined}
+          step={numeric ? "any" : undefined}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           disabled={disabled}

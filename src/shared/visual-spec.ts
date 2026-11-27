@@ -1,4 +1,8 @@
 import { z } from "zod";
+import type { SongField, SongProfile } from "./domain";
+import { expandScoreRhythm, scoreSourceReferenceSchema } from "./score-rhythm";
+import type { ScoreRhythm } from "./score-rhythm";
+import { parseTimeSignature, tempoBpmSchema, tempoUnitSchema, tempoUnitWholeNotes } from "./song-rhythm";
 import {
   capabilityCatalog,
   elementTypeValues,
@@ -179,8 +183,8 @@ export interface AudioMapSection {
   label: string;
   start_seconds: number;
   end_seconds: number;
-  start_bar: number;
-  end_bar: number;
+  start_bar: number | null;
+  end_bar: number | null;
   energy_mean: number;
   energy_peak: number;
   spectral_flux_mean: number;
@@ -189,16 +193,19 @@ export interface AudioMapSection {
 export interface AudioMap {
   source: "audio" | "score-reference";
   duration_seconds: number;
-  bpm: number;
-  bpm_confidence: number;
+  /** Absence identifies an analysis saved by the previous grid generator. */
+  beat_status?: "unknown" | "tracked" | "regular";
+  bpm: number | null;
+  bpm_confidence: number | null;
   beats: number[];
   downbeats: number[];
+  score_measures?: ReturnType<typeof expandScoreRhythm>["measures"];
   sections: AudioMapSection[];
   energy_curve: Array<{ time: number; energy: number }>;
   spectrum_curve?: Array<{ time: number; bands: number[] }>;
   onsets: number[];
   summary_for_llm: {
-    bpm: number;
+    bpm: number | null;
     duration_seconds: number;
     section_labels: string[];
     energy_arc: string;
@@ -214,10 +221,20 @@ export const audioMapSchema = z
       .number()
       .positive()
       .max(24 * 60 * 60),
-    bpm: z.number().min(30).max(240),
-    bpm_confidence: z.number().min(0).max(1),
+    beat_status: z.enum(["unknown", "tracked", "regular"]).optional(),
+    bpm: tempoBpmSchema.nullable(),
+    bpm_confidence: z.number().min(0).max(1).nullable(),
     beats: z.array(z.number().nonnegative()).max(200_000),
     downbeats: z.array(z.number().nonnegative()).max(60_000),
+    score_measures: z.array(z.object({
+      id: z.string(),
+      startSeconds: z.number().nonnegative(),
+      endSeconds: z.number().positive(),
+      timeSignature: z.string(),
+      tempoBpm: tempoBpmSchema,
+      tempoUnit: tempoUnitSchema,
+      source: scoreSourceReferenceSchema,
+    }).strict()).max(4000).optional(),
     sections: z
       .array(
         z
@@ -226,8 +243,8 @@ export const audioMapSchema = z
             label: z.string(),
             start_seconds: z.number().nonnegative(),
             end_seconds: z.number().positive(),
-            start_bar: z.number().int().positive(),
-            end_bar: z.number().int().positive(),
+            start_bar: z.number().int().positive().nullable(),
+            end_bar: z.number().int().positive().nullable(),
             energy_mean: z.number().min(0).max(1),
             energy_peak: z.number().min(0).max(1),
             spectral_flux_mean: z.number().min(0).max(1),
@@ -259,7 +276,7 @@ export const audioMapSchema = z
     onsets: z.array(z.number().nonnegative()).max(200_000),
     summary_for_llm: z
       .object({
-        bpm: z.number().min(30).max(240),
+        bpm: tempoBpmSchema.nullable(),
         duration_seconds: z.number().positive(),
         section_labels: z.array(z.string()),
         energy_arc: z.string(),
@@ -269,6 +286,30 @@ export const audioMapSchema = z
   })
   .strict()
   .superRefine((audiomap, context) => {
+    const status = audiomap.beat_status;
+    if (
+      status &&
+      (audiomap.summary_for_llm.bpm !== audiomap.bpm ||
+        (status === "regular") !== (audiomap.bpm !== null) ||
+        (status === "unknown") !== !audiomap.beats.length ||
+        (status !== "regular" && audiomap.bpm_confidence !== null))
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["beat_status"],
+        message: "节拍状态与速度或拍点不一致",
+      });
+    const beatSet = new Set(audiomap.beats);
+    if (
+      status &&
+      audiomap.source === "audio" &&
+      audiomap.downbeats.some((time) => !beatSet.has(time))
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["downbeats"],
+        message: "小节强拍必须对应节拍点",
+      });
     const checkOrdered = (values: number[], path: string) => {
       for (let index = 0; index < values.length; index += 1) {
         if (values[index]! > audiomap.duration_seconds)
@@ -288,6 +329,25 @@ export const audioMapSchema = z
     checkOrdered(audiomap.beats, "beats");
     checkOrdered(audiomap.downbeats, "downbeats");
     checkOrdered(audiomap.onsets, "onsets");
+    if (audiomap.score_measures) {
+      if (audiomap.source !== "score-reference" || !audiomap.score_measures.length)
+        context.addIssue({
+          code: "custom",
+          path: ["score_measures"],
+          message: "小节时间线必须来自简谱",
+        });
+      for (const [index, measure] of audiomap.score_measures.entries()) {
+        if (measure.startSeconds !== (audiomap.score_measures[index - 1]?.endSeconds ?? 0) ||
+            measure.endSeconds <= measure.startSeconds ||
+            measure.endSeconds > audiomap.duration_seconds ||
+            !parseTimeSignature(measure.timeSignature))
+          context.addIssue({
+            code: "custom",
+            path: ["score_measures", index],
+            message: "小节拍号或连续时间范围无效",
+          });
+      }
+    }
     for (let index = 0; index < audiomap.sections.length; index += 1) {
       const section = audiomap.sections[index]!;
       if (
@@ -334,49 +394,71 @@ export const audioMapSchema = z
 
 /** 仅有简谱时构造一个可追踪来源的参考音乐骨架。 */
 export function buildReferenceAudiomap(
-  tempoBpm: number | null,
-  durationSeconds?: number,
-  source: AudioMap["source"] = "score-reference",
+  profile: Pick<SongProfile, "tempoBpm" | "timeSignature" | "tempoUnit">,
+  scoreRhythm?: ScoreRhythm,
 ): AudioMap {
-  const bpm =
-    Number.isFinite(tempoBpm) && tempoBpm && tempoBpm >= 30 && tempoBpm <= 240
-      ? tempoBpm
-      : 96;
+  const reviewed = (field?: SongField<string | number>) =>
+    field?.confirmed && (field.source === "user" || field.reviewedByUser);
+  const tempo = tempoBpmSchema.safeParse(profile.tempoBpm.value);
+  const bpm = reviewed(profile.tempoBpm) && tempo.success ? tempo.data : null;
+  const meter = reviewed(profile.timeSignature)
+    ? parseTimeSignature(profile.timeSignature.value)
+    : null;
+  const tempoUnit = reviewed(profile.tempoUnit)
+    ? profile.tempoUnit?.value
+    : null;
+  const pulseSeconds = bpm === null ? null : 60 / bpm;
+  const pulsesPerBar =
+    meter && tempoUnit
+      ? meter.numerator / meter.denominator / tempoUnitWholeNotes[tempoUnit]
+      : null;
+  const barSeconds =
+    pulseSeconds && pulsesPerBar ? pulseSeconds * pulsesPerBar : null;
   const loopSeconds = Math.max(
     4,
-    Math.min(16, Math.round(((4 * 4 * 60) / bpm) * 100) / 100),
+    Math.min(
+      16,
+      Math.round(
+        (barSeconds ? 4 * barSeconds : pulseSeconds ? 16 * pulseSeconds : 8) *
+          100,
+      ) / 100,
+    ),
   );
-  const referenceDuration =
-    durationSeconds ?? Number(((16 * 4 * 60) / bpm).toFixed(2));
-  const sectionEnd = Math.max(loopSeconds, referenceDuration);
+  // Keep a fixed preview horizon. A tempo marking alone gives no song duration.
+  const sectionEnd = 60;
+  const events = (interval: number | null) =>
+    interval === null
+      ? []
+      : Array.from({ length: Math.ceil(sectionEnd / interval) }, (_, index) =>
+          Number((index * interval).toFixed(6)),
+        ).filter((time) => time < sectionEnd);
+  const downbeats = events(barSeconds);
+  const beats = events(pulseSeconds);
   const section: AudioMapSection = {
     id: "sec_1",
     label: "score_reference",
     start_seconds: 0,
     end_seconds: sectionEnd,
-    start_bar: 1,
-    end_bar: Math.max(1, Math.round(sectionEnd / ((4 * 60) / bpm))),
+    start_bar: barSeconds === null ? null : 1,
+    end_bar: barSeconds === null ? null : downbeats.length,
     energy_mean: 0,
     energy_peak: 0,
     spectral_flux_mean: 0,
   };
-  const beats = Array.from(
-    { length: Math.max(1, Math.ceil((sectionEnd * bpm) / 60)) },
-    (_, index) => Number(((index * 60) / bpm).toFixed(4)),
-  );
-  return {
-    source,
+  const audiomap: AudioMap = {
+    source: "score-reference",
     duration_seconds: sectionEnd,
+    beat_status: bpm === null ? "unknown" : "regular",
     bpm,
-    bpm_confidence: tempoBpm ? 0.7 : 0.25,
+    bpm_confidence: null,
     beats,
-    downbeats: beats.filter((_, index) => index % 4 === 0),
+    downbeats,
     sections: [section],
     energy_curve: [
       { time: 0, energy: 0 },
       { time: sectionEnd, energy: 0 },
     ],
-    onsets: beats,
+    onsets: [],
     summary_for_llm: {
       bpm,
       duration_seconds: sectionEnd,
@@ -385,6 +467,45 @@ export function buildReferenceAudiomap(
       recommended_loop_seconds: loopSeconds,
     },
   };
+  if (!scoreRhythm?.measures.length) return audiomap;
+
+  const expanded = expandScoreRhythm(scoreRhythm);
+  const duration = expanded.measures.at(-1)?.endSeconds ?? sectionEnd;
+  const sectionSize = Math.max(1, Math.ceil(expanded.measures.length / 100));
+  const sections = expanded.confirmed
+    ? expanded.measures.flatMap((measure, index) => {
+        if (index % sectionSize !== 0) return [];
+        const end = Math.min(index + sectionSize, expanded.measures.length);
+        return [{
+          ...section,
+          id: `score_measure_${index + 1}`,
+          label: end === index + 1 ? `measure_${end}` : `measures_${index + 1}_${end}`,
+          start_seconds: measure.startSeconds,
+          end_seconds: expanded.measures[end - 1]!.endSeconds,
+          start_bar: index + 1,
+          end_bar: end,
+        }];
+      })
+    : [{ ...section, start_bar: null, end_bar: null }];
+  return audioMapSchema.parse({
+    ...audiomap,
+    bpm: null,
+    beat_status: expanded.beats.length ? "tracked" : "unknown",
+    duration_seconds: duration,
+    beats: expanded.beats,
+    downbeats: expanded.downbeats,
+    onsets: expanded.onsets,
+    sections,
+    ...(expanded.confirmed ? { score_measures: expanded.measures } : {}),
+    energy_curve: [],
+    summary_for_llm: {
+      ...audiomap.summary_for_llm,
+      bpm: null,
+      duration_seconds: duration,
+      section_labels: sections.map(({ label }) => label),
+      recommended_loop_seconds: expanded.confirmed ? Math.max(4, Math.min(16, duration)) : 8,
+    },
+  });
 }
 
 /** 返回一个经过规范校验、可以直接交给模板库的默认视觉方案。 */

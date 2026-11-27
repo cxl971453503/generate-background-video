@@ -277,7 +277,7 @@ export function PaintSplashLayer({
       ];
     }
     const { beats, period: loopSeconds } = audioClock;
-    const impactsPerBeat = strokeCount / beats.length;
+    const impactsPerBeat = beats.length ? strokeCount / beats.length : 1;
     const subdivisionsPerBeat =
       impactsPerBeat >= 1.5 ? Math.min(4, Math.ceil(impactsPerBeat)) : 1;
     const beatSlots = beats.length * subdivisionsPerBeat;
@@ -301,13 +301,13 @@ export function PaintSplashLayer({
       const gravity = 700 + random() * 600;
       const beatSlot = Math.floor((index * beatSlots) / strokeCount);
       const beatIndex = Math.floor(beatSlot / subdivisionsPerBeat);
-      const beat = beats[beatIndex]!;
-      const nextBeat = beats[beatIndex + 1] ?? beats[0]! + loopSeconds;
+      const beat = beats[beatIndex] ?? 0;
+      const nextBeat = beats[beatIndex + 1] ?? (beats[0] ?? 0) + loopSeconds;
       const subdivision =
         (beatSlot % subdivisionsPerBeat) / subdivisionsPerBeat;
-      const impactPhase = wrap(
-        (beat + (nextBeat - beat) * subdivision) / loopSeconds,
-      );
+      const impactPhase = beats.length
+        ? wrap((beat + (nextBeat - beat) * subdivision) / loopSeconds)
+        : index / strokeCount;
       let backgroundColor = colors[7] ?? colors[0] ?? "#6858F4";
       for (
         let canvasIndex = canvasPaint.length - 1;

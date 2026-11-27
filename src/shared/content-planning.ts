@@ -817,10 +817,11 @@ export function buildEmotionEvidenceSources(
     sourceRef: "audiomap.source",
     observedValue: audiomap.source,
   });
-  sources.push({
-    sourceRef: "audiomap.summary_for_llm.bpm",
-    observedValue: audiomap.summary_for_llm.bpm,
-  });
+  if (audiomap.summary_for_llm.bpm !== null)
+    sources.push({
+      sourceRef: "audiomap.summary_for_llm.bpm",
+      observedValue: audiomap.summary_for_llm.bpm,
+    });
   sources.push({
     sourceRef: "audiomap.summary_for_llm.duration_seconds",
     observedValue: audiomap.summary_for_llm.duration_seconds,
@@ -885,6 +886,12 @@ export function songPlanningFingerprintMaterial(
       source: audiomap.source,
       summary_for_llm: audiomap.summary_for_llm,
       sections: audiomap.sections,
+      ...(audiomap.score_measures ? {
+        score_measures: audiomap.score_measures,
+        beats: audiomap.beats,
+        downbeats: audiomap.downbeats,
+        onsets: audiomap.onsets,
+      } : {}),
     },
   });
 }
@@ -935,13 +942,23 @@ export function validateVisualPlanAudioReferences(
   );
   return candidates.candidates.flatMap((candidate) =>
     candidate.plan.elements.flatMap((element) => {
-      const sectionIds = element.motionPlan?.audioResponse?.sectionIds ?? [];
-      return sectionIds
+      const motion = element.motionPlan;
+      const sectionIds = motion?.audioResponse?.sectionIds ?? [];
+      const issues = sectionIds
         .filter((sectionId) => !validSectionIds.has(sectionId))
         .map(
           (sectionId) =>
             `元素「${element.elementId}」引用了不存在的音乐段落「${sectionId}」`,
         );
+      if (
+        audiomap.beat_status === "unknown" &&
+        (motion?.speedOrPeriod.unit === "beats" ||
+          motion?.audioResponse?.basis === "beats")
+      )
+        issues.push(
+          `元素「${element.elementId}」在节拍未知时使用了节拍计时或响应`,
+        );
+      return issues;
     }),
   );
 }
@@ -1162,7 +1179,7 @@ export function buildEmotionAdvisorPrompt(input: {
     "证据不足时允许空画像或低置信判断；confidence 低于 0.35 时必须填写 abstainReason。情绪维度无法判断时 valence/arousal 使用 null，dominantEmotions 可为空。",
     `固定版本：promptVersion=${EMOTION_ADVISOR_PROMPT_VERSION}; schemaVersion=${EMOTION_PROFILE_SCHEMA_VERSION}; version=1。sourceFingerprint=${input.sourceFingerprint}`,
     `evidence_sources：${JSON.stringify(input.evidenceSources)}`,
-    `audiomap：${JSON.stringify({ source: input.audiomap.source, summary_for_llm: input.audiomap.summary_for_llm, sections: input.audiomap.sections })}`,
+    `audiomap：${JSON.stringify({ source: input.audiomap.source, beat_status: input.audiomap.beat_status, summary_for_llm: input.audiomap.summary_for_llm, sections: input.audiomap.sections })}`,
     `已确认歌曲资料：${JSON.stringify(
       Object.fromEntries(
         Object.entries(input.profile)
@@ -1185,7 +1202,7 @@ export function buildVisualDirectorPrompt(input: {
     "必须返回恰好 3 个独立候选。candidateId 与 plan 内容由你输出；elementId、enabled、userApproved、origin、状态、版本和来源指纹由本地系统补齐。三个方案的差异必须落在内容、构图或动效本身，不能只换配色或名称。",
     "每个方案说明整体概念、叙事、主体与环境、构图、色彩方向及其情绪依据。逐元素写明角色、内容、层级、位置、enabled、静态/动态/混合分类。静态项必须给出制作/素材方式；动态项必须给出起始状态、运动方式、轨迹、速度/周期、幅度、出现/消失方式、循环帧数与闭合策略。只在真实 audiomap.source=audio 时允许引用 beat/sections 响应；段落 ID 必须来自本次 audiomap。",
     "实现能力边界：抽象渐变、几何图形、粒子、网格、光带、涟漪等可由固定 SVG/React 模板原语表达；具体建筑、礼拜空间、室内外场景、自然风景、人物、动物、复杂材质、摄影质感、石墙/水面纹理和体积光等不能用模板图形还原。凡是这类具体场景或复杂光影，必须把静态项 preparation 设为 generated_image，并提供足够具体的 imagePrompt；不要把它们写成 template_primitive。generated_image 是本产品支持的实现方案，后续自动对应 AI 生成静态图与本地图片层。",
-    "三个候选必须在内容、构图或动效语言上存在实质差异；只换名称、描述或色彩方向不算不同。distinguishingAxis 与 distinctionExplanation 必须准确指出差异。",
+    "三个候选必须在内容、构图或动效语言上存在实质差异；只换名称、描述或色彩方向不算不同。distinguishingAxis 与 distinctionExplanation 必须准确指出差异。beat_status 为 unknown 时使用秒或帧计时。简谱参考节拍可用于 beats；录音能量响应需要 audio 来源。",
     "此阶段不输出能力 ID、VisualSpec、代码或外部服务调用细节；但必须依据上面的实现能力边界选择正确的静态制作方式。背景中禁止文字、歌词、曲名、Logo、水印及 UI。",
     `固定版本：promptVersion=${VISUAL_DIRECTOR_PROMPT_VERSION}; schemaVersion=${VISUAL_PLAN_CANDIDATE_SCHEMA_VERSION}; version=1。sourceFingerprint=${input.sourceFingerprint}`,
     `已确认歌曲资料：${JSON.stringify(
@@ -1195,7 +1212,7 @@ export function buildVisualDirectorPrompt(input: {
           .map(([key, field]) => [key, field.value]),
       ),
     )}`,
-    `audiomap：${JSON.stringify({ source: input.audiomap.source, summary_for_llm: input.audiomap.summary_for_llm, sections: input.audiomap.sections })}`,
+    `audiomap：${JSON.stringify({ source: input.audiomap.source, beat_status: input.audiomap.beat_status, summary_for_llm: input.audiomap.summary_for_llm, sections: input.audiomap.sections })}`,
     `evidence_based_emotion_profile：${JSON.stringify(input.emotionProfile)}`,
   ].join("\n\n");
 }

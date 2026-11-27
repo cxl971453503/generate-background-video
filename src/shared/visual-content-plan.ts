@@ -397,12 +397,12 @@ export const visualContentPlanSchema = z
       }
       if (
         element.motionPlan?.speedOrPeriod.unit === "beats" &&
-        (plan.origin !== "song" || plan.audiomapSource !== "audio")
+        (plan.origin !== "song" || !plan.audiomapSource)
       ) {
         context.addIssue({
           code: "custom",
           path: ["elements", index, "motionPlan", "speedOrPeriod"],
-          message: "以节拍计时需要歌曲任务中的真实音频分析数据",
+          message: "以节拍计时需要歌曲任务中的音乐骨架",
         });
       }
     });

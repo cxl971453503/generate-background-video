@@ -17,6 +17,7 @@ import type {
   WorkspaceState,
 } from "../shared/domain";
 import type { AudioMap } from "../shared/visual-spec";
+import type { ScoreRhythm } from "../shared/score-rhythm";
 import type {
   PlanningPromptSnapshot,
   VisualPlanCandidates,
@@ -185,6 +186,9 @@ const api = {
     confirmed: boolean,
   ): Promise<WorkspaceState> =>
     ipcRenderer.invoke("task:save-profile", taskId, profile, confirmed),
+  /** 保存用户逐小节校对后的简谱节奏。 */
+  saveScoreRhythm: (taskId: string, rhythm: ScoreRhythm): Promise<WorkspaceState> =>
+    ipcRenderer.invoke("task:save-score-rhythm", taskId, rhythm),
   /** 为歌曲生成推荐风格。 */
   recommendSongStyles: (
     taskId: string,

@@ -36,7 +36,6 @@ const paintLineTypes = new Set(["light_streak", "path_layer", "grid_drift"]);
 export function LoopBackground({
   spec,
   audiomap,
-  audiomapSummary,
   assetSources,
   assetDurations,
   timing,
@@ -45,13 +44,13 @@ export function LoopBackground({
   const audioClock = useMemo(
     () =>
       makeAudioClock(
-        timing?.audio ??
-          resolveAudioTiming(spec, audiomap, [], audiomapSummary?.bpm),
+        timing?.audio ?? resolveAudioTiming(spec, audiomap),
         spec.fps,
         spec.loop.loop_frames,
         audiomap,
+        timing?.version === 1,
       ),
-    [spec, audiomap, audiomapSummary?.bpm, timing],
+    [spec, audiomap, timing],
   );
   const hasPaintSplash = spec.elements.some(
     (element) => element.type === "paint_splash",

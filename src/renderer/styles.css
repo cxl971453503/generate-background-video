@@ -839,6 +839,7 @@ button {
   accent-color: #8b7af4;
 }
 .profile-field input,
+.profile-field select,
 .profile-field textarea {
   width: 100%;
   resize: vertical;
@@ -851,6 +852,7 @@ button {
   outline: 0;
 }
 .profile-field input:focus,
+.profile-field select:focus,
 .profile-field textarea:focus {
   border-color: #8170ef;
 }
@@ -1496,6 +1498,7 @@ button {
   text-align: right;
 }
 .profile-field input,
+.profile-field select,
 .profile-field textarea {
   min-height: 35px;
   padding: 8px 10px;
@@ -1788,11 +1791,25 @@ button {
   color: #e5e6eb;
   font-size: 12px;
 }
-.score-preview-modal > img {
+.score-preview-image-wrap {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  max-width: 100%;
+  max-height: calc(95vh - 70px);
+}
+.score-preview-image-wrap img {
+  display: block;
   max-width: 100%;
   max-height: calc(95vh - 70px);
   object-fit: contain;
   background: #0b0d12;
+}
+.score-preview-region {
+  position: absolute;
+  border: 2px solid #ffbf47;
+  background: #ffbf4726;
+  pointer-events: none;
 }
 .modal-header h2 {
   font-size: 20px;
@@ -2101,6 +2118,7 @@ body {
 .song-heading .section-eyebrow,
 .panel-heading h2,
 .profile-field input,
+.profile-field select,
 .profile-field textarea,
 .profile-placeholder .secondary-button,
 .style-copy strong,
@@ -2441,12 +2459,14 @@ body {
   padding-top: 1px;
 }
 .profile-field input,
+.profile-field select,
 .profile-field textarea {
   border-radius: 9px;
   border-color: #383d49;
   background: #11141b;
 }
 .profile-field input:focus,
+.profile-field select:focus,
 .profile-field textarea:focus {
   border-color: #9587ff;
   box-shadow: 0 0 0 3px #9587ff20;
@@ -2683,6 +2703,35 @@ body {
   border: 1px solid #303541;
   border-radius: 12px;
   background: #11141b;
+}
+.score-rhythm-review {
+  display: grid;
+  gap: 10px;
+  margin: 18px 0;
+  padding: 16px;
+  border: 1px solid #303541;
+  border-radius: 12px;
+  background: #11141b;
+}
+.score-rhythm-review h3,
+.score-rhythm-review p {
+  margin: 0;
+}
+.score-rhythm-editor {
+  width: 100%;
+  min-height: 240px;
+  resize: vertical;
+  padding: 12px;
+  border: 1px solid #303541;
+  border-radius: 8px;
+  background: #090b10;
+  color: #e1e3e9;
+  font: 12px/1.5 "Cascadia Code", Consolas, monospace;
+}
+.score-rhythm-pending {
+  margin: 12px 0 0;
+  color: #f2bd63;
+  font-size: 12px;
 }
 .score-attached-image {
   width: 64px;
@@ -5160,6 +5209,7 @@ body {
   font-size: 12px;
 }
 .profile-field input,
+.profile-field select,
 .profile-field textarea {
   border-color: var(--line);
   border-radius: 10px;
@@ -5168,6 +5218,7 @@ body {
   font-size: 12px;
 }
 .profile-field input:focus,
+.profile-field select:focus,
 .profile-field textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(157, 140, 255, 0.14);

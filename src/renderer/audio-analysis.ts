@@ -78,7 +78,92 @@ function calculateSpectrumBands(
 }
 
 /** 从本机解码后的音频缓冲区提取可复现的能量、起音和节拍骨架。 */
-export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
+/** Track sustained runs of attacks with a plausible, locally consistent pulse. */
+function trackBeats(
+  onsets: number[],
+  strengths: number[],
+): Pick<AudioMap, "beat_status" | "bpm" | "bpm_confidence" | "beats"> {
+  let runStart = 0;
+  let runEnd = 0;
+  let bestStart = 0;
+  let bestEnd = 0;
+  let previousInterval = 0;
+  for (let index = 1; index < onsets.length; index++) {
+    const interval = onsets[index]! - onsets[index - 1]!;
+    if (interval < 0.2499 || interval > 1.5001) {
+      runStart = runEnd = index;
+      previousInterval = 0;
+      continue;
+    }
+    if (previousInterval && Math.abs(interval / previousInterval - 1) > 0.22)
+      runStart = index - 1;
+    runEnd = index;
+    previousInterval = interval;
+    if (runEnd - runStart > bestEnd - bestStart) {
+      bestStart = runStart;
+      bestEnd = runEnd;
+    }
+  }
+
+  const intervals = bestEnd - bestStart;
+  if (
+    intervals < 5 ||
+    (intervals < 8 && intervals < (onsets.length - 1) * 0.55)
+  )
+    return {
+      beat_status: "unknown",
+      bpm: null,
+      bpm_confidence: null,
+      beats: [],
+    };
+
+  const observed = onsets.slice(bestStart, bestEnd + 1);
+  const first = observed[0]!;
+  const interval =
+    (observed[observed.length - 1]! - first) / (observed.length - 1);
+  const grid = observed.map((_, index) =>
+    Number((first + index * interval).toFixed(4)),
+  );
+  const tolerance = Math.min(0.035, interval * 0.07);
+  const maxError = grid.reduce(
+    (error, time, index) => Math.max(error, Math.abs(time - observed[index]!)),
+    0,
+  );
+  const pairedAttacks = Math.floor(strengths.length / 2);
+  let strongerEven = 0;
+  let strongerOdd = 0;
+  for (let index = 0; index < pairedAttacks * 2; index += 2) {
+    if (strengths[index]! > strengths[index + 1]! * 1.5) strongerEven++;
+    if (strengths[index + 1]! > strengths[index]! * 1.5) strongerOdd++;
+  }
+  const ambiguousHalfTempo =
+    Math.max(strongerEven, strongerOdd) >= pairedAttacks * 0.75;
+  if (
+    observed.length === onsets.length &&
+    maxError <= tolerance &&
+    !ambiguousHalfTempo
+  ) {
+    return {
+      beat_status: "regular",
+      bpm: Number((60 / interval).toFixed(2)),
+      bpm_confidence: Number((0.9 - (0.25 * maxError) / tolerance).toFixed(3)),
+      beats: grid,
+    };
+  }
+  return {
+    beat_status: "tracked",
+    bpm: null,
+    bpm_confidence: null,
+    beats: observed,
+  };
+}
+
+type AudioSamples = Pick<
+  AudioBuffer,
+  "sampleRate" | "length" | "numberOfChannels" | "duration" | "getChannelData"
+>;
+
+export function analyzeAudioBuffer(audio: AudioSamples): AudioMap {
   const sampleRate = audio.sampleRate;
   const hopSeconds = 0.1;
   const hopSamples = Math.max(1, Math.round(sampleRate * hopSeconds));
@@ -107,7 +192,11 @@ export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
       Math.min(sortedEnergy.length - 1, Math.floor(sortedEnergy.length * 0.95))
     ] || 1;
   const energy = rawEnergy.map((value) => Math.min(1, value / scale));
-  const spectrumHopBins = Math.max(1, Math.round(0.25 / hopSeconds));
+  const spectrumHopBins = Math.max(
+    1,
+    Math.round(0.25 / hopSeconds),
+    Math.ceil(bins / 10_000),
+  );
   const rawSpectrum = Array.from(
     { length: Math.ceil(bins / spectrumHopBins) },
     (_, sampleIndex) => {
@@ -136,52 +225,59 @@ export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
       Number(Math.min(1, value / spectrumScales[band]!).toFixed(4)),
     ),
   }));
-  const flux = energy.map((value, index) =>
-    Math.max(0, value - (energy[index - 1] ?? value)),
+  const onsetHopSamples = Math.max(1, Math.round(sampleRate * 0.01));
+  const onsetHopSeconds = onsetHopSamples / sampleRate;
+  const attackStride = Math.max(1, Math.floor(onsetHopSamples / 128));
+  let previousLevel = 0;
+  const flux = Array.from(
+    { length: Math.ceil(audio.length / onsetHopSamples) },
+    (_, index) => {
+      const start = index * onsetHopSamples;
+      const end = Math.min(audio.length, start + onsetHopSamples);
+      let sum = 0;
+      let count = 0;
+      for (const channel of channels)
+        for (let sample = start; sample < end; sample += attackStride) {
+          sum += channel[sample]! ** 2;
+          count++;
+        }
+      const level = count ? Math.sqrt(sum / count) : 0;
+      const rise = Math.max(0, level - previousLevel);
+      previousLevel = level;
+      return rise;
+    },
   );
   const fluxMean =
     flux.reduce((sum, value) => sum + value, 0) / Math.max(1, flux.length);
   const fluxVariance =
     flux.reduce((sum, value) => sum + (value - fluxMean) ** 2, 0) /
     Math.max(1, flux.length);
-  const onsetThreshold = fluxMean + Math.sqrt(fluxVariance) * 0.65;
+  const onsetThreshold = Math.max(
+    0.003,
+    fluxMean + Math.sqrt(fluxVariance) * 1.25,
+  );
   const onsetBins: number[] = [];
-  for (let index = 1; index < flux.length - 1; index += 1) {
+  for (let index = 0; index < flux.length; index += 1) {
     if (
       flux[index]! >= onsetThreshold &&
-      flux[index]! >= flux[index - 1]! &&
-      flux[index]! > flux[index + 1]! &&
+      flux[index]! > (flux[index - 1] ?? 0) &&
+      flux[index]! >= (flux[index + 1] ?? 0) &&
       (!onsetBins.length ||
-        (index - onsetBins[onsetBins.length - 1]!) * hopSeconds >= 0.16)
+        (index - onsetBins[onsetBins.length - 1]!) * onsetHopSeconds >= 0.12)
     )
       onsetBins.push(index);
   }
-  const onsetBinSet = new Set(onsetBins);
-  const onsetSeries = Array.from({ length: bins }, (_, index) =>
-    onsetBinSet.has(index) ? 1 : 0,
+  const onsets = onsetBins.map((index) => index * onsetHopSeconds);
+  const rhythm = trackBeats(
+    onsets,
+    onsetBins.map((index) => flux[index]!),
   );
-  let bestBpm = 96;
-  let bestScore = 0;
-  for (
-    let lag = Math.max(2, Math.round(60 / 180 / hopSeconds));
-    lag <= Math.round(60 / 60 / hopSeconds);
-    lag += 1
-  ) {
-    let score = 0;
-    for (let index = lag; index < onsetSeries.length; index += 1)
-      score += onsetSeries[index]! * onsetSeries[index - lag]!;
-    if (score > bestScore) {
-      bestScore = score;
-      bestBpm = Math.round(60 / (lag * hopSeconds));
-    }
-  }
   const durationSeconds = audio.duration;
-  const beats = Array.from(
-    { length: Math.ceil((durationSeconds * bestBpm) / 60) },
-    (_, index) => Number(((index * 60) / bestBpm).toFixed(4)),
+  const curveStep = Math.max(
+    1,
+    Math.round(0.5 / hopSeconds),
+    Math.ceil(bins / 10_000),
   );
-  const downbeats = beats.filter((_, index) => index % 4 === 0);
-  const curveStep = Math.max(1, Math.round(0.5 / hopSeconds));
   const energyCurve = energy
     .filter((_, index) => index % curveStep === 0)
     .map((value, index) => ({
@@ -197,87 +293,43 @@ export function analyzeAudioBuffer(audio: AudioBuffer): AudioMap {
     values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
   const energyDelta = average(lastThird) - average(firstThird);
   const energyArc =
-    energyDelta > 0.2
-      ? "low_build_high_release_low"
-      : energyDelta < -0.2
-        ? "high_drop_low"
-        : "steady_mid";
+    sortedEnergy[sortedEnergy.length - 1]! < 0.003
+      ? "unknown"
+      : energyDelta > 0.2
+        ? "low_build_high_release_low"
+        : energyDelta < -0.2
+          ? "high_drop_low"
+          : "steady_mid";
   const section = {
     id: "sec_1",
     label: "full",
     start_seconds: 0,
     end_seconds: durationSeconds,
-    start_bar: 1,
-    end_bar: Math.max(1, Math.round((durationSeconds * bestBpm) / 240)),
+    start_bar: null,
+    end_bar: null,
     energy_mean: Number(average(energy).toFixed(4)),
     energy_peak: Number(Math.max(...energy.slice(0, 20_000)).toFixed(4)),
     spectral_flux_mean: Number(fluxMean.toFixed(4)),
   };
-  const loopSeconds = Math.max(2, Number(((16 * 60) / bestBpm).toFixed(2)));
-  const bpmConfidence = Math.max(
-    0.15,
-    Math.min(0.95, (bestScore / Math.max(1, onsetBins.length)) * 4),
-  );
+  const loopSeconds =
+    rhythm.bpm === null
+      ? 8
+      : Math.max(2, Number(((16 * 60) / rhythm.bpm).toFixed(2)));
   return {
     source: "audio",
     duration_seconds: durationSeconds,
-    bpm: bestBpm,
-    bpm_confidence: Number(bpmConfidence.toFixed(3)),
-    beats,
-    downbeats,
+    ...rhythm,
+    downbeats: [],
     sections: [section],
     energy_curve: energyCurve,
     spectrum_curve: spectrumCurve,
-    onsets: onsetBins.map((index) => Number((index * hopSeconds).toFixed(3))),
+    onsets,
     summary_for_llm: {
-      bpm: bestBpm,
+      bpm: rhythm.bpm,
       duration_seconds: durationSeconds,
       section_labels: ["full"],
       energy_arc: energyArc,
       recommended_loop_seconds: loopSeconds,
     },
   };
-}
-
-/** 在 Worker 内通过受控 URL 分析音频，避免把音频编码为 IPC Base64。 */
-export async function analyzeAudioUrl(url: string): Promise<AudioMap> {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("音频资源读取失败");
-  const bytes = await response.arrayBuffer();
-  const context = new AudioContext();
-  try {
-    const buffer = await context.decodeAudioData(bytes);
-    if (
-      !Number.isFinite(buffer.duration) ||
-      buffer.duration <= 0 ||
-      buffer.duration > 600
-    )
-      throw new Error("当前版本仅支持分析 10 分钟以内的音频");
-    return analyzeAudioBuffer(buffer);
-  } finally {
-    await context.close();
-  }
-}
-
-let analysisWorker: Worker | null = null;
-let analysisRequestId = 0;
-
-/** 将解码和分析放入专用 Worker，主渲染线程只接收小型 AudioMap。 */
-export function analyzeAudioInWorker(url: string): Promise<AudioMap> {
-  analysisWorker ??= new Worker(
-    new URL("./audio-analysis.worker.ts", import.meta.url),
-    { type: "module" },
-  );
-  const worker = analysisWorker;
-  const id = ++analysisRequestId;
-  return new Promise((resolve, reject) => {
-    const onMessage = (event: MessageEvent) => {
-      if (event.data?.id !== id) return;
-      worker.removeEventListener("message", onMessage);
-      if (event.data.error) reject(new Error(event.data.error));
-      else resolve(event.data.audioMap as AudioMap);
-    };
-    worker.addEventListener("message", onMessage);
-    worker.postMessage({ id, url });
-  });
 }

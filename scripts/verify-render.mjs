@@ -354,11 +354,9 @@ try {
     "很多色彩的调色盘，多个颜色互相冲击，新的颜色仿佛被笔甩在画面上，循环播放",
     20,
   );
-  const paintInputProps = { audiomapSummary: { bpm: 148 } };
   cases.push({
     name: "paint-splash-prompt",
     spec: paintSpec,
-    inputProps: paintInputProps,
   });
   cases.push({
     name: "paint-splash-line-guard",
@@ -419,7 +417,6 @@ try {
         },
       ],
     },
-    inputProps: paintInputProps,
   });
   const forbiddenRandom = /Math\.random\s*\(/;
   for (const path of ["src/video"]) {
@@ -488,6 +485,7 @@ try {
   if (
     audioMap.source !== "audio" ||
     audioMap.beats.length < 10 ||
+    audioMap.bpm === null ||
     Math.abs(audioMap.bpm - 120) > 2
   )
     throw new Error(
@@ -535,6 +533,20 @@ try {
     name: "audio-visualizer",
     spec: audioVisualizerSpec,
     inputProps: { audiomap: audioMap },
+  });
+  cases.push({
+    name: "audio-visualizer-unknown-beat",
+    spec: audioVisualizerSpec,
+    inputProps: {
+      audiomap: {
+        ...audioMap,
+        beat_status: "unknown",
+        bpm: null,
+        bpm_confidence: null,
+        beats: [],
+        summary_for_llm: { ...audioMap.summary_for_llm, bpm: null },
+      },
+    },
   });
   const promptAudioSpec = createPromptVisualSpec("节拍频谱波形可视化", 10);
   if (
@@ -784,7 +796,7 @@ try {
       fixture_video: `data:video/mp4;base64,${(await readFile(outputPath)).toString("base64")}`,
     },
     timing: {
-      version: 1,
+      version: 2,
       fps: 30,
       totalFrames: 210,
       loopFrames: 210,

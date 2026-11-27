@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { parseScoreRecognition, parseScoreRhythmRecognition } from "../shared/score-recognition";
 import {
   DEFAULT_RENDER_DURATION_SECONDS,
   areFocusedProfileFieldsReviewed,
@@ -12,6 +13,7 @@ import {
 import type {
   RecognitionReview,
   SongProfile,
+  SongTask,
   StyleRecommendationReview,
   VisionConnectionTestResult,
   VisionProviderSettings,
@@ -141,19 +143,6 @@ const defaultSettings: PersistedSettings = {
   encryptedApiKey: "",
 };
 
-const recognizedField = z.object({
-  value: z.union([z.string(), z.number()]).nullable(),
-  confidence: z.enum(["high", "medium", "low", "unknown"]),
-});
-const recognitionSchema = z.object({
-  songTitle: recognizedField,
-  lyrics: recognizedField,
-  tempoBpm: recognizedField,
-  timeSignature: recognizedField,
-  keySignature: recognizedField,
-  mood: recognizedField,
-  notesSummary: recognizedField,
-});
 const styleRecommendationsSchema = z
   .object({
     recommendations: z
@@ -520,13 +509,8 @@ export async function prepareStyleRecommendation(
   ) {
     throw new Error("请先确认这首歌的资料");
   }
-  const recognizedBpm =
-    task.profile.tempoBpm.confidence === "high" ||
-    task.profile.tempoBpm.confidence === "medium"
-      ? task.profile.tempoBpm.value
-      : null;
-  const audiomap = task.audiomap ?? buildReferenceAudiomap(recognizedBpm);
-  if (task.audioAsset && (!task.audiomap || task.audiomap.source !== "audio"))
+  const audiomap = currentPlanningAudiomap(task.profile, task.audiomap, task.scoreRhythm);
+  if (task.audioAsset && (audiomap.source !== "audio" || !audiomap.beat_status))
     throw new Error("请先完成本地音频分析，再生成视觉方案");
   const settings = await readSettings();
   assertStoredApiKeyOrigin(settings, settings.endpoint);
@@ -535,6 +519,7 @@ export async function prepareStyleRecommendation(
     songTitle: "曲名",
     lyrics: "歌词",
     tempoBpm: "速度",
+    tempoUnit: "速度单位",
     timeSignature: "拍号",
     keySignature: "调性",
     mood: "情绪标记",
@@ -561,7 +546,7 @@ export async function prepareStyleRecommendation(
       )
         .filter(
           ([, field]) =>
-            field.confirmed && field.value !== null && field.value !== "",
+            field?.confirmed && field.value !== null && field.value !== "",
         )
         .map(([key]) => fieldLabels[key]),
       audiomap.source === "audio"
@@ -571,6 +556,14 @@ export async function prepareStyleRecommendation(
     audioSummaryIncluded: audiomap.source === "audio",
     audiomapSource: audiomap.source,
   };
+}
+
+function currentPlanningAudiomap(
+  profile: SongProfile,
+  saved?: AudioMap,
+  scoreRhythm?: SongTask["scoreRhythm"],
+): AudioMap {
+  return saved?.source === "audio" ? saved : buildReferenceAudiomap(profile, scoreRhythm);
 }
 
 /** 生成有证据依据的歌曲情绪画像和仅供审阅的视觉内容草案。 */
@@ -1077,17 +1070,14 @@ export async function planSongVisualContent(
   if (songProfileFingerprint(task.profile) !== consent.profileFingerprint) {
     throw new Error("歌曲资料已在确认期间变化，请重新确认内容规划请求");
   }
-  const recognizedBpm =
-    task.profile.tempoBpm.confidence === "high" ||
-    task.profile.tempoBpm.confidence === "medium"
-      ? task.profile.tempoBpm.value
-      : null;
-  const currentAudiomap =
-    task.audiomap ?? buildReferenceAudiomap(recognizedBpm);
+  const currentAudiomap = currentPlanningAudiomap(task.profile, task.audiomap, task.scoreRhythm);
   if (JSON.stringify(currentAudiomap) !== JSON.stringify(consent.audiomap)) {
     throw new Error("音乐骨架在确认期间变化，请重新确认内容规划请求");
   }
-  if (task.audioAsset && currentAudiomap.source !== "audio")
+  if (
+    task.audioAsset &&
+    (currentAudiomap.source !== "audio" || !currentAudiomap.beat_status)
+  )
     throw new Error("请先完成本地音频分析，再生成内容计划");
   const drafts = await createSongVisualContentDrafts({
     profile: task.profile,
@@ -1132,11 +1122,8 @@ export async function recommendSongStyles(taskId: string, token: string) {
   if (songProfileFingerprint(task.profile) !== consent.profileFingerprint) {
     throw new Error("歌曲资料已在确认期间变化，请重新确认推荐请求");
   }
-  if (
-    task.audioAsset &&
-    JSON.stringify(task.audiomap) !== JSON.stringify(consent.audiomap)
-  )
-    throw new Error("本地音频分析结果在确认期间变化，请重新确认推荐请求");
+  if (JSON.stringify(currentPlanningAudiomap(task.profile, task.audiomap, task.scoreRhythm)) !== JSON.stringify(consent.audiomap))
+    throw new Error("音乐骨架在确认期间变化，请重新确认推荐请求");
 
   const profile = Object.fromEntries(
     Object.entries(task.profile)
@@ -1145,6 +1132,7 @@ export async function recommendSongStyles(taskId: string, token: string) {
   );
   const audiomap = consent.audiomap;
   const audiomapSummary = {
+    beat_status: audiomap.beat_status ?? "legacy-grid",
     summary_for_llm: audiomap.summary_for_llm,
     sections: audiomap.sections,
   };
@@ -1762,25 +1750,11 @@ function safeEndpointLabel(endpoint: string): string {
   }
 }
 
-/** 将模型字段转换为应用内统一的数据来源和置信度结构。 */
-function makeField<T extends string | number>(
-  value: T | null,
-  confidence: "high" | "medium" | "low" | "unknown",
-) {
-  return {
-    value,
-    source: value === null ? ("unknown" as const) : ("score-image" as const),
-    confidence,
-    confirmed: false,
-    editedByUser: false,
-  };
-}
-
 /** 消耗一次性确认令牌，将确认清单中的图片发送给 Vision 服务并校验返回 JSON。 */
 async function generateProfileFromScore(
   taskId: string,
   token: string,
-): Promise<SongProfile> {
+): Promise<{ profile: SongProfile; scoreRhythm?: ReturnType<typeof parseScoreRhythmRecognition> }> {
   const consent = pendingReviews.get(token);
   pendingReviews.delete(token);
   if (!consent || consent.taskId !== taskId || consent.expiresAt < Date.now())
@@ -1838,7 +1812,7 @@ async function generateProfileFromScore(
               content: [
                 {
                   type: "text",
-                  text: '识读这张简谱图片。不要猜测图片中没有依据的信息。仅返回一个 JSON 对象，不要 Markdown。每个字段格式为 {"value": string|number|null, "confidence": "high"|"medium"|"low"|"unknown"}。字段必须为 songTitle（曲名）、lyrics（可见歌词）、tempoBpm（明确标记的 BPM 数值）、timeSignature（拍号）、keySignature（调号或调性）、mood（只能依据谱面文字标记，不能主观猜测）、notesSummary（可辨识音符、节奏、段落结构的简要说明）。未识别字段的 value 设为 null、confidence 设为 unknown。',
+                  text: '识读这些简谱图片。仅返回一个 JSON 对象。歌曲资料字段各包含 value 和 confidence（high、medium、low 或 unknown）。songTitle、lyrics、keySignature、mood、notesSummary 的 value 为字符串。mood 只记录谱面文字。tempoBpm 为 1–400 的数值，tempoUnit 只能是 eighth、quarter、dotted-quarter、half，对应明确标出的八分、四分、附点四分、二分音符。timeSignature 使用 3/4、6/8 等分数字符串。缺失或不明确的字段返回 {"value":null,"confidence":"unknown"}。不要根据拍号猜测速度单位。另返回 scoreRhythm，结构为 {"measures":[{"label":"小节号","timeSignature":"3/4","tempoBpm":120,"tempoUnit":"quarter","pickup":false,"repeatStart":false,"repeatEnd":false,"ending":null,"source":{"page":1,"region":[左,上,右,下]},"events":[{"id":"全谱唯一的事件ID","kind":"note","start":"0/1","duration":"1/4","dotted":0,"tieFrom":null,"tieTo":null,"degree":1,"source":{"page":1,"region":[左,上,右,下]}}]}]}。region 是相对整张图片宽高的 0–1 归一化边界，page 是本次上传图片序号，从 1 开始。音符和休止都必须逐项输出，start 和 duration 以全音符为 1 的有理数表示，附点单独写在 dotted。延音关系用事件 id 表示，反复一二房明确标注。读不清的节奏不要猜，留空 measures。所有小节均为未确认候选，后续由用户逐小节复核。',
                 },
                 ...images,
               ],
@@ -1886,43 +1860,14 @@ async function generateProfileFromScore(
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "");
-  const recognized = recognitionSchema.parse(JSON.parse(jsonText));
-  /** 仅保留符合字符串字段类型的模型结果。 */
-  const stringValue = (value: string | number | null): string | null =>
-    typeof value === "string" ? value : null;
-  /** 仅保留有限数值，忽略格式错误或非数字的模型结果。 */
-  const numberValue = (value: string | number | null): number | null =>
-    typeof value === "number" && Number.isFinite(value) ? value : null;
-
+  const parsed = JSON.parse(jsonText) as unknown;
+  const assetIds = task.scoreAssets.map((asset) => asset.id);
+  const record = z.record(z.string(), z.unknown()).safeParse(parsed);
   return {
-    songTitle: makeField(
-      stringValue(recognized.songTitle.value),
-      recognized.songTitle.confidence,
-    ),
-    lyrics: makeField(
-      stringValue(recognized.lyrics.value),
-      recognized.lyrics.confidence,
-    ),
-    tempoBpm: makeField(
-      numberValue(recognized.tempoBpm.value),
-      recognized.tempoBpm.confidence,
-    ),
-    timeSignature: makeField(
-      stringValue(recognized.timeSignature.value),
-      recognized.timeSignature.confidence,
-    ),
-    keySignature: makeField(
-      stringValue(recognized.keySignature.value),
-      recognized.keySignature.confidence,
-    ),
-    mood: makeField(
-      stringValue(recognized.mood.value),
-      recognized.mood.confidence,
-    ),
-    notesSummary: makeField(
-      stringValue(recognized.notesSummary.value),
-      recognized.notesSummary.confidence,
-    ),
+    profile: parseScoreRecognition(parsed),
+    ...(record.success
+      ? { scoreRhythm: parseScoreRhythmRecognition(record.data.scoreRhythm, assetIds) }
+      : {}),
   };
 }
 
@@ -1931,6 +1876,6 @@ export async function recognizeSongTask(
   taskId: string,
   token: string,
 ): Promise<Awaited<ReturnType<typeof saveRecognizedSongProfile>>> {
-  const profile = await generateProfileFromScore(taskId, token);
-  return saveRecognizedSongProfile(taskId, profile);
+  const result = await generateProfileFromScore(taskId, token);
+  return saveRecognizedSongProfile(taskId, result.profile, result.scoreRhythm);
 }

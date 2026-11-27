@@ -3,6 +3,8 @@ import type { AudioMap, EmotionProfile, VisualSpec } from "./visual-spec";
 import type { SongVisualContentDrafts } from "./content-planning";
 import type { RenderPlan } from "./visual-content-plan";
 import type { FrozenRender } from "./loop-timing";
+import type { ScoreRhythm } from "./score-rhythm";
+import type { tempoUnits } from "./song-rhythm";
 
 export type Confidence = "high" | "medium" | "low" | "unknown";
 export type FieldSource = "user" | "score-image" | "model" | "unknown";
@@ -17,6 +19,8 @@ export interface SongField<T> {
   confidence: Confidence;
   confirmed: boolean;
   editedByUser: boolean;
+  recognitionIssue?: string;
+  reviewedByUser?: true;
 }
 
 export interface ScoreAsset {
@@ -174,6 +178,7 @@ export interface SongProfile {
   songTitle: SongField<string>;
   lyrics: SongField<string>;
   tempoBpm: SongField<number>;
+  tempoUnit?: SongField<(typeof tempoUnits)[number]>;
   timeSignature: SongField<string>;
   keySignature: SongField<string>;
   mood: SongField<string>;
@@ -319,6 +324,7 @@ export interface SongTask {
   profile: SongProfile | null;
   /** 用户完成整首歌曲资料审核后设为 true，与逐字段勾选状态分开保存。 */
   profileConfirmed: boolean;
+  scoreRhythm?: ScoreRhythm;
   styleOptions: StyleOption[];
   /** 确定性生成的音乐骨架，供情绪画像和模板参数使用。 */
   audiomap?: AudioMap;
@@ -353,7 +359,9 @@ export function areFocusedProfileFieldsReviewed(profile: SongProfile): boolean {
 /** 生成稳定的歌曲资料指纹，以便在请求期间资料变化时拒绝模型响应。 */
 export function songProfileFingerprint(profile: SongProfile): string {
   return JSON.stringify(
-    Object.entries(profile).map(([key, field]) => [key, field.value]),
+    Object.entries(profile).map(([key, field]) =>
+      field.reviewedByUser ? [key, field.value, true] : [key, field.value],
+    ),
   );
 }
 
@@ -434,6 +442,13 @@ export const emptySongProfile = (): SongProfile => ({
     editedByUser: false,
   },
   tempoBpm: {
+    value: null,
+    source: "unknown",
+    confidence: "unknown",
+    confirmed: false,
+    editedByUser: false,
+  },
+  tempoUnit: {
     value: null,
     source: "unknown",
     confidence: "unknown",

@@ -37,6 +37,7 @@ import type {
 } from "../shared/domain";
 import {
   audioMapSchema,
+  buildReferenceAudiomap,
   emotionProfileSchema,
   normalizeVisualSpec,
   validateEmotionProfileReferences,
@@ -45,6 +46,7 @@ import {
 import type { AudioMap, EmotionProfile } from "../shared/visual-spec";
 import type { VisualSpec } from "../shared/visual-spec";
 import type { SongVisualContentDrafts } from "../shared/content-planning";
+import { scoreRhythmSchema } from "../shared/score-rhythm";
 import {
   buildEmotionEvidenceSources,
   songPlanningFingerprintMaterial,
@@ -73,6 +75,7 @@ import type {
 } from "../shared/visual-content-plan";
 import { resolveAudioTiming, resolveVideoTiming } from "../shared/loop-timing";
 import type { RenderTiming } from "../shared/loop-timing";
+import { songProfileSchema } from "../shared/score-recognition";
 import {
   fingerprintFile,
   fingerprintJson,
@@ -154,7 +157,7 @@ export async function freezeCompiledVisualSpec(
     .filter(({ enabled }) => enabled)
     .flatMap((element) => element.motionPlan?.audioResponse?.sectionIds ?? []);
   const snapshot = freezeRender(spec, {
-    version: 1,
+    version: 2,
     fps: spec.fps,
     totalFrames: Math.round(spec.duration_seconds * spec.fps),
     loopFrames: spec.loop.loop_frames,
@@ -183,24 +186,6 @@ const maxTaskImageBytes = 100 * 1024 * 1024;
 const maxAudioBytes = 50 * 1024 * 1024;
 const maxResourceImageBytes = 50 * 1024 * 1024;
 const maxResourceVideoBytes = 300 * 1024 * 1024;
-/** 为歌曲资料字段统一定义值、来源、置信度与人工确认状态。 */
-const profileField = <T extends z.ZodType>(valueSchema: T) =>
-  z.object({
-    value: valueSchema,
-    source: z.enum(["user", "score-image", "model", "unknown"]),
-    confidence: z.enum(["high", "medium", "low", "unknown"]),
-    confirmed: z.boolean(),
-    editedByUser: z.boolean(),
-  });
-const songProfileSchema = z.object({
-  songTitle: profileField(z.string().max(200).nullable()),
-  lyrics: profileField(z.string().max(50000).nullable()),
-  tempoBpm: profileField(z.number().min(1).max(400).nullable()),
-  timeSignature: profileField(z.string().max(32).nullable()),
-  keySignature: profileField(z.string().max(64).nullable()),
-  mood: profileField(z.string().max(500).nullable()),
-  notesSummary: profileField(z.string().max(5000).nullable()),
-});
 const recommendationCandidateSchema = z
   .object({
     name: z.string().trim().min(2).max(80),
@@ -452,6 +437,20 @@ function assertScoreTaskEditable(task: SongTask) {
 
 /** 简谱图片变化后，保留资料草稿但要求重新确认并刷新风格。 */
 function invalidateScoreDerivedData(task: SongTask) {
+  if (task.scoreRhythm) {
+    const currentAssetIds = new Set(task.scoreAssets.map(({ id }) => id));
+    task.scoreRhythm = {
+      ...task.scoreRhythm,
+      measures: task.scoreRhythm.measures.map((measure) => ({
+        ...measure,
+        confirmed: false,
+      })),
+    };
+    if (task.scoreRhythm.measures.some(({ source, events }) =>
+      !currentAssetIds.has(source.assetId) ||
+      events.some((event) => !currentAssetIds.has(event.source.assetId)),
+    )) task.scoreRhythm = undefined;
+  }
   task.audiomap = undefined;
   markVisualContentDraftsStale(task);
   markRenderPlanStale(task);
@@ -641,6 +640,9 @@ async function loadWorkspaceOnce(): Promise<WorkspaceState> {
       parsed.tasks.map(async (task) => {
         const restored = {
           ...task,
+          ...(task.scoreRhythm
+            ? { scoreRhythm: scoreRhythmSchema.parse(task.scoreRhythm) }
+            : {}),
           ...(task.visualContentDrafts
             ? {
                 visualContentDrafts: songVisualContentDraftsSchema.parse(
@@ -1105,8 +1107,9 @@ async function saveSongVisualContentDraftsUnsafe(
     throw new Error("本地音频分析在内容规划期间变化，请重新生成");
   }
   if (
-    task.audiomap &&
-    JSON.stringify(task.audiomap) !== JSON.stringify(audiomap)
+    !task.audioAsset &&
+    JSON.stringify(buildReferenceAudiomap(task.profile, task.scoreRhythm)) !==
+      JSON.stringify(audiomap)
   )
     throw new Error("音乐骨架在内容规划期间变化，请重新生成");
   const drafts = songVisualContentDraftsSchema.parse(
@@ -1773,6 +1776,7 @@ async function saveSongProfileUnsafe(
   profile: SongProfile,
   confirmed: boolean,
   recognitionResult = false,
+  recognizedScoreRhythm?: unknown,
 ): Promise<WorkspaceState> {
   const state = await loadWorkspace();
   const task = state.tasks.find((item) => item.id === taskId);
@@ -1794,10 +1798,35 @@ async function saveSongProfileUnsafe(
     )
   )
     throw new Error("至少填写一项歌曲资料后再确认");
-  const changed =
-    task.profile &&
-    JSON.stringify(task.profile) !== JSON.stringify(validatedProfile);
+  const nextProfile = Object.fromEntries(
+    Object.entries(validatedProfile).map(([key, field]) => [
+      key,
+      {
+        ...field,
+        confirmed: confirmed || field.confirmed,
+        ...(confirmed &&
+        ["tempoBpm", "timeSignature", "tempoUnit"].includes(key)
+          ? { reviewedByUser: true }
+          : {}),
+      },
+    ]),
+  ) as SongProfile;
+  const previousScoreRhythm = task.scoreRhythm;
+  if (recognitionResult && recognizedScoreRhythm && !task.scoreRhythm?.measures.some(({ confirmed }) => confirmed)) {
+    const rhythm = scoreRhythmSchema.parse(recognizedScoreRhythm);
+    const assetIds = new Set(task.scoreAssets.map((asset) => asset.id));
+    if (rhythm.measures.some((measure) =>
+      !assetIds.has(measure.source.assetId) ||
+      measure.events.some((event) => !assetIds.has(event.source.assetId))))
+      throw new Error("识谱节奏候选引用了无效的简谱图片");
+    task.scoreRhythm = rhythm;
+  }
+  const changed = Boolean(
+    (task.profile && JSON.stringify(task.profile) !== JSON.stringify(nextProfile)) ||
+    (recognitionResult && JSON.stringify(previousScoreRhythm) !== JSON.stringify(task.scoreRhythm)),
+  );
   if (changed) {
+    if (task.audiomap?.source === "score-reference") task.audiomap = undefined;
     task.styleOptions = task.styleOptions.map((style) => ({
       ...style,
       stale: true,
@@ -1806,16 +1835,40 @@ async function saveSongProfileUnsafe(
     markVisualContentDraftsStale(task);
     markRenderPlanStale(task);
   }
-  task.profile = Object.fromEntries(
-    Object.entries(validatedProfile).map(([key, field]) => [
-      key,
-      { ...field, confirmed: confirmed || field.confirmed },
-    ]),
-  ) as SongProfile;
+  task.profile = nextProfile;
   task.profileConfirmed = confirmed;
   if (confirmed && task.title === "未命名歌曲" && task.profile.songTitle.value)
     task.title = task.profile.songTitle.value;
   task.status = confirmed ? "profile-confirmed" : "review-required";
+  task.updatedAt = new Date().toISOString();
+  return saveWorkspace(state);
+}
+
+/** 保存人工编辑的逐小节节奏，来源必须仍属于当前歌曲简谱。 */
+async function saveScoreRhythmUnsafe(
+  taskId: string,
+  rhythmInput: unknown,
+): Promise<WorkspaceState> {
+  const state = await loadWorkspace();
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) throw new Error("找不到这首歌的任务");
+  assertScoreTaskEditable(task);
+  const rhythm = scoreRhythmSchema.parse(rhythmInput);
+  const assetIds = new Set(task.scoreAssets.map((asset) => asset.id));
+  for (const measure of rhythm.measures) {
+    if (!assetIds.has(measure.source.assetId) ||
+        measure.events.some((event) => !assetIds.has(event.source.assetId)))
+      throw new Error("谱面节奏引用了已移除或不属于当前歌曲的图片");
+  }
+  task.scoreRhythm = rhythm;
+  if (task.audiomap?.source === "score-reference") task.audiomap = undefined;
+  markVisualContentDraftsStale(task);
+  markRenderPlanStale(task);
+  task.styleOptions = task.styleOptions.map((style) => ({
+    ...style,
+    stale: true,
+    selected: false,
+  }));
   task.updatedAt = new Date().toISOString();
   return saveWorkspace(state);
 }
@@ -1846,6 +1899,11 @@ async function saveRecommendedSongStylesUnsafe(
   if (songProfileFingerprint(task.profile) !== expectedProfileFingerprint)
     throw new Error("歌曲资料已在推荐期间变化，请重新生成方案");
   const validatedAudiomap = audioMapSchema.parse(audiomap) as AudioMap;
+  const currentAudiomap = task.audioAsset
+    ? task.audiomap
+    : buildReferenceAudiomap(task.profile, task.scoreRhythm);
+  if (JSON.stringify(currentAudiomap) !== JSON.stringify(validatedAudiomap))
+    throw new Error("音乐骨架在推荐期间变化，请重新生成方案");
   const validatedEmotionProfile = emotionProfileSchema.parse(emotionProfile);
   const profileReferenceIssues = validateEmotionProfileReferences(
     validatedEmotionProfile,
@@ -2563,28 +2621,16 @@ export const saveSongProfile = (
   profile: SongProfile,
   confirmed: boolean,
 ) => serializeMutation(() => saveSongProfileUnsafe(taskId, profile, confirmed));
-/** 识谱结果自动保存并确认，要求任务仍处于识谱状态。 */
+/** 保存用户校对后的结构化简谱节奏。 */
+export const saveScoreRhythm = (taskId: string, rhythm: unknown) =>
+  serializeMutation(() => saveScoreRhythmUnsafe(taskId, rhythm));
+/** 识谱结果作为待人工复核的资料保存。 */
 export const saveRecognizedSongProfile = (
   taskId: string,
   profile: SongProfile,
+  scoreRhythm?: unknown,
 ) =>
-  serializeMutation(() => {
-    const hasRecognizedValues = Object.values(profile).some(
-      (field) => field.value !== null && field.value !== "",
-    );
-    const confirmedProfile = Object.fromEntries(
-      Object.entries(profile).map(([key, field]) => [
-        key,
-        { ...field, confirmed: hasRecognizedValues },
-      ]),
-    ) as SongProfile;
-    return saveSongProfileUnsafe(
-      taskId,
-      confirmedProfile,
-      hasRecognizedValues,
-      true,
-    );
-  });
+  serializeMutation(() => saveSongProfileUnsafe(taskId, profile, false, true, scoreRhythm));
 /** 基于歌曲资料生成一组三风格候选。 */
 export const saveRecommendedSongStyles = (
   taskId: string,

@@ -15,7 +15,6 @@ import type {
 export interface LoopBackgroundProps {
   spec: VisualSpec;
   audiomap?: AudioMap;
-  audiomapSummary?: AudioMap["summary_for_llm"];
   assetSources?: Record<string, string>;
   assetDurations?: Record<string, number>;
   timing?: RenderTiming;

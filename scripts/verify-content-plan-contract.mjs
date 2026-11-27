@@ -15,6 +15,189 @@ try {
   const planning = await server.ssrLoadModule(
     "/src/shared/content-planning.ts",
   );
+  {
+  const scoreRhythm = await server.ssrLoadModule(
+    "/src/shared/score-rhythm.ts",
+  );
+  const recognition = await server.ssrLoadModule(
+    "/src/shared/score-recognition.ts",
+  );
+  const source = {
+    assetId: "score-1",
+    page: 1,
+    region: [0, 0, 1, 1],
+  };
+  const recognizedRhythm = recognition.parseScoreRhythmRecognition({
+    measures: [{
+      label: "1",
+      timeSignature: "3/4",
+      tempoBpm: 120,
+      tempoUnit: "quarter",
+      pickup: false,
+      repeatStart: false,
+      repeatEnd: false,
+      ending: null,
+      source: { page: 1, region: [0, 0, 1, 1] },
+      events: [{
+        id: "e1",
+        kind: "rest",
+        start: "0/1",
+        duration: "3/4",
+        dotted: 0,
+        tieFrom: null,
+        tieTo: null,
+        degree: null,
+      }],
+    }],
+  }, ["score-1"]);
+  assert.equal(recognizedRhythm.measures[0].confirmed, false);
+  assert.equal(recognizedRhythm.measures[0].events[0].source.assetId, "score-1");
+  const measure = (id, overrides = {}) => ({
+    id,
+    label: id,
+    timeSignature: "3/4",
+    tempoBpm: 120,
+    tempoUnit: "quarter",
+    pickup: false,
+    repeatStart: false,
+    repeatEnd: false,
+    ending: null,
+    events: [],
+    source,
+    confirmed: true,
+    ...overrides,
+  });
+  const threeFour = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [measure("m1")],
+  });
+  assert.deepEqual(threeFour.beats, [0, 0.5, 1]);
+  assert.deepEqual(threeFour.downbeats, [0]);
+  const sixEightQuarter = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [measure("m1", { timeSignature: "6/8" })],
+  });
+  const sixEightDottedQuarter = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [measure("m1", { timeSignature: "6/8", tempoUnit: "dotted-quarter" })],
+  });
+  assert.deepEqual(sixEightQuarter.beats, [0, 0.5, 1]);
+  assert.deepEqual(sixEightDottedQuarter.beats, [0, 0.5]);
+  const pickup = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [
+      measure("pickup", {
+        pickup: true,
+        events: [{
+          id: "pickup-note",
+          kind: "note",
+          start: "0/1",
+          duration: "1/4",
+          dotted: 0,
+          tieFrom: null,
+          tieTo: null,
+          degree: 1,
+          source,
+        }],
+      }),
+      measure("m1"),
+    ],
+  });
+  assert.deepEqual(pickup.downbeats, [0.5]);
+  const endings = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [
+      measure("m1", { repeatStart: true }),
+      measure("first-ending", { repeatEnd: true, ending: 1 }),
+      measure("second-ending", { ending: 2 }),
+      measure("m2"),
+    ],
+  });
+  assert.deepEqual(endings.downbeats, [0, 1.5, 3, 4.5, 6]);
+  assert.deepEqual(endings.measures.map(({ id }) => id), [
+    "m1", "first-ending", "m1", "second-ending", "m2",
+  ]);
+  const { buildReferenceAudiomap, audioMapSchema } = await server.ssrLoadModule(
+    "/src/shared/visual-spec.ts",
+  );
+  const { emptySongProfile } = await server.ssrLoadModule("/src/shared/domain.ts");
+  const profile = emptySongProfile();
+  profile.tempoBpm = { ...profile.tempoBpm, source: "user", value: 120, confirmed: true };
+  const scoreMap = buildReferenceAudiomap(profile, { version: 1, measures: [
+    measure("m1"),
+    measure("m2", { timeSignature: "6/8", tempoUnit: "dotted-quarter", tempoBpm: 60 }),
+  ] });
+  assert.equal(audioMapSchema.safeParse(scoreMap).success, true);
+  assert.equal(scoreMap.duration_seconds, 3.5);
+  assert.equal(scoreMap.bpm, null);
+  assert.deepEqual(scoreMap.beats, [0, 0.5, 1, 1.5, 2.5]);
+  assert.equal(scoreMap.score_measures[1].timeSignature, "6/8");
+  assert.equal(JSON.stringify(audioMapSchema.parse(scoreMap)), JSON.stringify(scoreMap));
+  const { resolveAudioTiming } = await server.ssrLoadModule(
+    "/src/shared/loop-timing.ts",
+  );
+  const { createDefaultVisualSpec } = await server.ssrLoadModule("/src/shared/visual-spec.ts");
+  const spec = createDefaultVisualSpec();
+  const timing = resolveAudioTiming(spec, scoreMap);
+  assert.equal(timing.mode, "score_reference");
+  assert.equal(timing.beatSource, "map");
+  const note = (id, overrides = {}) => ({
+    id, kind: "note", start: "0/1", duration: "3/4",
+    dotted: 0, tieFrom: null, tieTo: null, degree: 1, source, ...overrides,
+  });
+  const tied = scoreRhythm.scoreRhythmSchema.parse({ version: 1, measures: [
+    measure("m1", { events: [note("e1", { tieTo: "e2" })] }),
+    measure("m2", { events: [note("e2", { tieFrom: "e1" })] }),
+  ] });
+  assert.deepEqual(scoreRhythm.expandScoreRhythm(tied).onsets, [0]);
+  const longMap = buildReferenceAudiomap(profile, {
+    version: 1,
+    measures: Array.from({ length: 101 }, (_, index) => measure(`m${index}`)),
+  });
+  assert.equal(audioMapSchema.safeParse(longMap).success, true);
+  assert.equal(longMap.score_measures.length, 101);
+  const repeated = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [
+      measure("m1", { repeatStart: true }),
+      measure("m2", { repeatEnd: true }),
+    ],
+  });
+  assert.deepEqual(repeated.downbeats, [0, 1.5, 3, 4.5]);
+  const pending = scoreRhythm.expandScoreRhythm({
+    version: 1,
+    measures: [measure("m1", { confirmed: false })],
+  });
+  assert.equal(pending.confirmed, false);
+  assert.deepEqual(pending.beats, []);
+  const pendingMap = buildReferenceAudiomap(profile, {
+    version: 1, measures: [measure("m1", { confirmed: false })],
+  });
+  assert.equal(pendingMap.beat_status, "unknown");
+  assert.deepEqual(pendingMap.beats, []);
+  assert.equal(
+    scoreRhythm.scoreRhythmSchema.safeParse({
+      version: 1,
+      measures: [
+        measure("m1", {
+          events: [{
+            id: "e1",
+            kind: "note",
+            start: "0/1",
+            duration: "1/1",
+            dotted: 0,
+            tieFrom: null,
+            tieTo: null,
+            degree: 1,
+            source,
+          }],
+        }),
+      ],
+    }).success,
+    false,
+    "events exceeding the measure capacity must be rejected",
+  );
+  }
   const now = new Date().toISOString();
   const catalog = contract.createCurrentCapabilityCatalog(now);
   assert.equal(
@@ -1563,8 +1746,119 @@ try {
     /audiomap|emotion_profile|song_profile/,
   );
 
-  const { createDefaultVisualSpec, normalizeVisualSpec } =
-    await server.ssrLoadModule("/src/shared/visual-spec.ts");
+  const {
+    audioMapSchema,
+    buildReferenceAudiomap,
+    createDefaultVisualSpec,
+    normalizeVisualSpec,
+  } = await server.ssrLoadModule("/src/shared/visual-spec.ts");
+  const { analyzeAudioBuffer } = await server.ssrLoadModule(
+    "/src/renderer/audio-analysis.ts",
+  );
+  const { parseScoreRecognition, songProfileSchema } =
+    await server.ssrLoadModule("/src/shared/score-recognition.ts");
+  const analyzeClicks = (times) => {
+    const sampleRate = 16_000;
+    const duration = 8;
+    const samples = new Float32Array(sampleRate * duration);
+    for (const time of times)
+      samples.fill(
+        0.6,
+        Math.round(time * sampleRate),
+        Math.round(time * sampleRate) + 100,
+      );
+    return audioMapSchema.parse(
+      analyzeAudioBuffer({
+        sampleRate,
+        length: samples.length,
+        duration,
+        numberOfChannels: 1,
+        getChannelData: () => samples,
+      }),
+    );
+  };
+  for (const times of [[], [0.31, 0.48, 0.94, 2.16, 3.2, 4.75, 5.08, 6.46]]) {
+    const result = analyzeClicks(times);
+    assert.equal(result.beat_status, "unknown");
+    assert.equal(result.bpm, null);
+    assert.deepEqual(result.beats, []);
+    assert.deepEqual(result.downbeats, []);
+    assert.equal(result.onsets.length, times.length);
+    assert.equal(result.sections[0].start_bar, null);
+  }
+  const regular = analyzeClicks(
+    Array.from({ length: 12 }, (_, index) => 0.37 + index * 0.53),
+  );
+  assert.equal(regular.beat_status, "regular");
+  assert.ok(Math.abs(regular.bpm - 60 / 0.53) < 0.1);
+  assert.equal(regular.beats[0], 0.37);
+  assert.deepEqual(regular.downbeats, []);
+  const accelerating = [0.37, 1.07, 1.73, 2.35, 2.93, 3.47, 3.97, 4.43];
+  const tracked = analyzeClicks(accelerating);
+  assert.equal(tracked.beat_status, "tracked");
+  assert.equal(tracked.bpm, null);
+  assert.deepEqual(tracked.beats, tracked.onsets);
+  assert.equal(tracked.beats.length, accelerating.length);
+
+  const answer = (value) => ({ value, confidence: "high" });
+  const score = parseScoreRecognition({
+    songTitle: answer("三拍测试"),
+    lyrics: answer(null),
+    tempoBpm: answer("120"),
+    tempoUnit: answer("quarter"),
+    timeSignature: answer("3 ／ 4"),
+    keySignature: answer(12),
+    mood: answer(null),
+    notesSummary: answer("可读"),
+  });
+  assert.equal(score.tempoBpm.value, 120);
+  assert.equal(score.tempoBpm.confirmed, false);
+  assert.equal(score.timeSignature.value, "3/4");
+  assert.equal(score.keySignature.value, null);
+  assert.equal(score.keySignature.confidence, "unknown");
+  assert.ok(songProfileSchema.parse(score).keySignature.recognitionIssue);
+  assert.equal(score.lyrics.recognitionIssue, undefined);
+  for (const wrong of ["Allegro", 401])
+    assert.ok(
+      parseScoreRecognition({ tempoBpm: answer(wrong) }).tempoBpm
+        .recognitionIssue,
+    );
+  assert.equal(buildReferenceAudiomap(score).beat_status, "unknown");
+  const legacyScore = {
+    ...score,
+    tempoBpm: { ...score.tempoBpm, confirmed: true },
+  };
+  assert.equal(buildReferenceAudiomap(legacyScore).bpm, null);
+  const reviewed = (value) => ({
+    ...score.tempoBpm,
+    value,
+    confirmed: true,
+    reviewedByUser: true,
+  });
+  const reference = (bpm, meter, unit) =>
+    audioMapSchema.parse(
+      buildReferenceAudiomap({
+        tempoBpm: reviewed(bpm),
+        timeSignature: reviewed(meter),
+        tempoUnit: reviewed(unit),
+      }),
+    );
+  assert.deepEqual(
+    reference(120, "3/4", "quarter").downbeats.slice(0, 3),
+    [0, 1.5, 3],
+  );
+  assert.deepEqual(
+    reference(120, "6/8", "dotted-quarter").downbeats.slice(0, 3),
+    [0, 1, 2],
+  );
+  assert.deepEqual(
+    reference(120, "6/8", "eighth").downbeats.slice(0, 3),
+    [0, 3, 6],
+  );
+  assert.deepEqual(reference(120, "6/8", null).downbeats, []);
+  assert.deepEqual(reference(120, "6/8", null).onsets, []);
+  assert.equal(reference(1, "3/4", "quarter").bpm, 1);
+  assert.equal(reference(400, "3/4", "quarter").bpm, 400);
   const {
     resolveAudioTiming,
     makeAudioClock,
@@ -1578,21 +1872,39 @@ try {
   const music = {
     source: "audio",
     duration_seconds: 180,
-    bpm: 120,
+    beat_status: "tracked",
+    bpm: null,
+    bpm_confidence: null,
     beats: [40.45, 41, 41.67, 59.5, 60],
+    downbeats: [],
     onsets: [39.99, 41, 60],
     energy_curve: [],
+    spectrum_curve: [],
     sections: [{ id: "section", start_seconds: 40 }],
     summary_for_llm: { recommended_loop_seconds: 10 },
   };
   const sync = resolveAudioTiming(spec, music, ["section"]);
   assert.equal(sync.mode, "source_sync");
   assert.equal(sync.rate, 1);
+  assert.equal(sync.beatSource, "map");
+  assert.equal(sync.bpm, null);
   assert.equal(sync.startSeconds, 40);
   const clock = makeAudioClock(sync, 30, 600, music);
   assert.deepEqual(clock.onsets, [1]);
   assert.equal(getAudioFrame(clock, 30, 30, 600).sourceSeconds, 41);
   assert.equal(getAudioFrame(clock, 30, 30, 600).beatPhase, 0);
+  const silentMap = {
+    ...music,
+    beat_status: "unknown",
+    beats: [],
+    bpm: null,
+    bpm_confidence: null,
+  };
+  const silentTiming = resolveAudioTiming(spec, silentMap);
+  assert.equal(resolveAudioTiming(spec, music).beatSource, "none");
+  const silentClock = makeAudioClock(silentTiming, 30, 600, silentMap);
+  assert.deepEqual(silentClock.beats, []);
+  assert.equal(getAudioFrame(silentClock, 30, 30, 600).beatPhase, null);
   assert.equal(getAudioFrame(clock, 30, 30, 600).onsetPulse, 1);
   assert.equal(getAudioFrame(clock, 0, 30, 600).seamBlend, 0);
   assert.equal(getAudioFrame(clock, 600, 30, 600).seamBlend, 0);
@@ -1607,7 +1919,7 @@ try {
   );
 
   const approved = freezeRender(spec, {
-    version: 1,
+    version: 2,
     fps: 30,
     totalFrames: 600,
     loopFrames: 600,
@@ -1631,6 +1943,35 @@ try {
     /编译快照/,
   );
   assert.throws(() => validateFrozenRender(undefined, spec, music), /重新编译/);
+  const { beat_status: _legacyBeatStatus, ...legacyMap } = {
+    ...music,
+    bpm: 120,
+  };
+  const legacyAudio = {
+    ...sync,
+    beatSource: "map",
+    bpm: 120,
+    beatOffsetSeconds: legacyMap.beats[0],
+  };
+  const legacy = freezeRender(spec, {
+    ...approved.timing,
+    version: 1,
+    audio: legacyAudio,
+    audioMapFingerprint: fingerprintJson(legacyMap),
+  });
+  assert.equal(validateFrozenRender(legacy, spec, legacyMap).timing.version, 1);
+  assert.equal(
+    resolveAudioTiming(spec, legacyMap, ["section"]).beatSource,
+    "none",
+  );
+  const legacyClock = makeAudioClock(
+    { ...legacyAudio, beatSource: "bpm" },
+    30,
+    600,
+    legacyMap,
+    true,
+  );
+  assert.ok(legacyClock.beats.length > 0);
 
   const video = resolveVideoTiming(600, 30, 2.13);
   const playback = getVideoPlayback(video);

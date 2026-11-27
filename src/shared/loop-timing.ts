@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AudioMap, VisualSpec } from "./visual-spec";
+import { tempoBpmSchema } from "./song-rhythm";
 
 export const fingerprintSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
@@ -15,11 +16,12 @@ const audioTimingSchema = z
     sourceSeconds: z.number().positive(),
     rate: z.number().positive(),
     seamFrames: z.number().int().positive(),
-    beatSource: z.enum(["map", "bpm"]),
-    bpm: z.number().min(30).max(240),
+    beatSource: z.enum(["map", "bpm", "none"]),
+    bpm: tempoBpmSchema.nullable(),
     beatOffsetSeconds: z.number().nonnegative(),
   })
-  .strict();
+  .strict()
+  .refine(({ beatSource, bpm }) => beatSource !== "bpm" || bpm !== null);
 
 const videoTimingSchema = z
   .object({
@@ -32,7 +34,7 @@ const videoTimingSchema = z
 
 export const renderTimingSchema = z
   .object({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     fps: z.number().int().positive(),
     totalFrames: z.number().int().positive(),
     loopFrames: z.number().int().positive(),
@@ -60,7 +62,12 @@ export const renderTimingSchema = z
       ]),
     ),
   })
-  .strict();
+  .strict()
+  .refine(({ version, audio }) =>
+    version === 1
+      ? audio.beatSource !== "none" && audio.bpm !== null
+      : audio.beatSource !== "bpm",
+  );
 
 export const frozenRenderSchema = z
   .object({
@@ -78,7 +85,6 @@ export function resolveAudioTiming(
   spec: VisualSpec,
   map?: AudioMap,
   sectionIds: readonly string[] = [],
-  referenceBpm = 120,
 ): AudioTiming {
   const loopSeconds = spec.loop.loop_frames / spec.fps;
   const mode = !map
@@ -97,11 +103,13 @@ export function resolveAudioTiming(
     mode === "source_sync" ? (section?.start_seconds ?? 0) : 0;
   const sourceSeconds =
     mode === "song_overview" ? map!.duration_seconds : loopSeconds;
-  const beatSource = map?.beats.some(
-    (beat) => beat >= startSeconds && beat < startSeconds + sourceSeconds,
-  )
-    ? "map"
-    : "bpm";
+  const beatSource =
+    map?.beat_status &&
+    map.beats.some(
+      (beat) => beat >= startSeconds && beat < startSeconds + sourceSeconds,
+    )
+      ? "map"
+      : "none";
   return {
     mode,
     startSeconds,
@@ -115,8 +123,8 @@ export function resolveAudioTiming(
       ),
     ),
     beatSource,
-    bpm: map?.bpm ?? referenceBpm,
-    beatOffsetSeconds: map?.beats[0] ?? 0,
+    bpm: beatSource === "map" ? (map?.bpm ?? null) : null,
+    beatOffsetSeconds: beatSource === "map" ? (map?.beats[0] ?? 0) : 0,
   };
 }
 
@@ -130,6 +138,7 @@ export function makeAudioClock(
   fps: number,
   loopFrames: number,
   map?: AudioMap,
+  legacy = false,
 ) {
   const period = loopFrames / fps;
   const end = timing.startSeconds + timing.sourceSeconds;
@@ -142,13 +151,17 @@ export function makeAudioClock(
         .map(outputSeconds),
     ),
   ];
-  const beatInterval = 60 / timing.bpm;
-  const firstBeat = Math.ceil(
-    (timing.startSeconds - timing.beatOffsetSeconds) / beatInterval,
-  );
   const beats: number[] =
     timing.beatSource === "map" ? toOutput(map?.beats ?? []) : [];
-  if (!beats.length) {
+  if (
+    !beats.length &&
+    (timing.beatSource === "bpm" || legacy) &&
+    timing.bpm !== null
+  ) {
+    const beatInterval = 60 / timing.bpm;
+    const firstBeat = Math.ceil(
+      (timing.startSeconds - timing.beatOffsetSeconds) / beatInterval,
+    );
     for (
       let index = firstBeat;
       timing.beatOffsetSeconds + index * beatInterval < end;
@@ -192,12 +205,15 @@ export function getAudioFrame(
   loopFrames: number,
 ) {
   const seconds = localFrame / fps;
-  const [previousBeat, nextBeat] = eventBounds(
-    clock.beats,
-    seconds,
-    clock.period,
-  );
-  const beatPhase = (seconds - previousBeat) / (nextBeat - previousBeat);
+  let beatPhase: number | null = null;
+  if (clock.beats.length) {
+    const [previousBeat, nextBeat] = eventBounds(
+      clock.beats,
+      seconds,
+      clock.period,
+    );
+    beatPhase = (seconds - previousBeat) / (nextBeat - previousBeat);
+  }
   const onsetDistance = clock.onsets.length
     ? Math.min(
         ...eventBounds(clock.onsets, seconds, clock.period).map((event) =>

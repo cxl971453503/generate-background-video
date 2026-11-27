@@ -357,7 +357,6 @@ async function renderJob(taskId: string, jobId: string) {
   const inputProps = {
     spec,
     audiomap: context.job.audiomap,
-    audiomapSummary: context.job.audiomap?.summary_for_llm,
     assetSources: materializedAssets.sources,
     assetDurations: materializedAssets.durations,
     timing,

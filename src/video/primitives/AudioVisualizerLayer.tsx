@@ -216,8 +216,9 @@ export function AudioVisualizerLayer({
   );
   const { sourceSeconds: time, seamBlend, onsetPulse } = frame;
   const { startSeconds } = audioClock.timing;
-  const beatPhase = frame.beatPhase * Math.PI * 2;
-  const beatPulse = 0.5 + 0.5 * Math.cos(beatPhase);
+  const beatPhase = (frame.beatPhase ?? progress) * Math.PI * 2;
+  const beatPulse =
+    frame.beatPhase === null ? 0 : 0.5 + 0.5 * Math.cos(beatPhase);
   const energyCurve = audioClock.map?.energy_curve ?? [];
   const energy = sampleEnergy(energyCurve, time);
   const seamEnergy =

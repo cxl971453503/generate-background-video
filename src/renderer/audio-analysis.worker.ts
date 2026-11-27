@@ -1,15 +1,24 @@
-import { analyzeAudioUrl } from "./audio-analysis";
+import { analyzeAudioBuffer } from "./audio-analysis";
 
-type Request = { id: number; url: string };
+export type AudioAnalysisRequest = {
+  channels: Float32Array<ArrayBuffer>[];
+  sampleRate: number;
+  duration: number;
+};
 
-self.onmessage = async (event: MessageEvent<Request>) => {
-  const { id, url } = event.data;
+self.onmessage = (event: MessageEvent<AudioAnalysisRequest>) => {
+  const { channels, sampleRate, duration } = event.data;
   try {
-    const audioMap = await analyzeAudioUrl(url);
-    self.postMessage({ id, audioMap });
+    const audioMap = analyzeAudioBuffer({
+      length: channels[0]!.length,
+      numberOfChannels: channels.length,
+      sampleRate,
+      duration,
+      getChannelData: (channel) => channels[channel]!,
+    });
+    self.postMessage({ audioMap });
   } catch (error) {
     self.postMessage({
-      id,
       error: error instanceof Error ? error.message : "音频分析失败",
     });
   }
